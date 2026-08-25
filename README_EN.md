@@ -13,7 +13,7 @@ Prometheus is the only required data source. TiDB credentials are optional and a
 
 - Cluster activity: QPS, transaction completion rate (TPS), P99 latency, connections, active sessions, errors, and TiDB/TiKV/PD availability.
 - Current diagnostics: long-running queries, long transactions, and inter-component TLS status.
-- Node view: role, status, version, uptime, QPS, connections, CPU, RSS, host memory, and TiKV logical read/write OPS.
+- Node view: role, status, version, uptime, QPS, connections, CPU, RSS, host memory, and TiKV read/write command rates.
 - TiKV request view: OPS, average latency, P99 latency, and accumulated time load per second.
 - TiKV thread pools: Unified Read, Raft Store, Async Apply, gRPC Poll, Storage Read, and GC Worker CPU.
 - SQL type view: DML/transaction, DDL, administration, and other statements in four columns.
@@ -25,9 +25,9 @@ Prometheus is the only required data source. TiDB credentials are optional and a
 - Linux for interactive TTY mode. Other platforms can use `--once` or `--plain`.
 - Go 1.23 or newer when building from source.
 - Network access to the Prometheus HTTP API.
-- Optional network access to TiDB SQL port `4000` when `-u/-p` is enabled.
+- Optional access to auto-discovered SQL port `4000` or the supplied `--mysql-address`.
 
-For SQL-enhanced diagnostics, TiTop takes the hosts of UP TiDB instances returned by Prometheus, replaces their status port with the standard SQL port `4000`, and connects to the first reachable address. Non-standard TiDB SQL ports are not currently supported.
+By default TiTop takes UP TiDB hosts from Prometheus and tries SQL port `4000`. Use `--mysql-address` for a non-standard port, proxy, load balancer, or Kubernetes Service.
 
 ## Quick Start
 
@@ -50,7 +50,7 @@ Optionally prepend a display name for the cluster:
 ./titop -m production@http://10.0.0.10:9090
 ```
 
-When omitted, the cluster name is displayed as `unknown`. The name is display-only; it is not converted into a Prometheus `tidb_cluster` label filter. Use a Prometheus endpoint whose data belongs to the intended cluster.
+When omitted, the cluster name is displayed as `unknown`. The name is display-only. With a shared Prometheus, pass `--cluster-label production` separately to add `tidb_cluster="production"` to every TiDB metric selector.
 
 ### SQL-enhanced diagnostics
 
@@ -67,6 +67,14 @@ export TITOP_MYSQL_PASSWORD='password'
 ./titop
 ```
 
+For clusters that require encrypted SQL connections, specify an address and CA:
+
+```bash
+./titop -m production@10.0.0.10:9090 -u monitor \
+  --mysql-address tidb.example.com:4000 --mysql-tls \
+  --mysql-tls-ca /etc/titop/ca.pem --mysql-tls-server-name tidb.example.com
+```
+
 `-u` and `-p` must be supplied together. The monitoring account must be able to read:
 
 - `INFORMATION_SCHEMA.CLUSTER_PROCESSLIST`
@@ -77,7 +85,7 @@ export TITOP_MYSQL_PASSWORD='password'
 > [!WARNING]
 > **Do not run TiTop as `root` or with another highly privileged administrative account.** Create a dedicated read-only monitoring account so that exposed credentials, accidental operations, or a compromised runtime environment cannot put the entire cluster at risk.
 
-Exact privileges vary by TiDB version and cluster security policy. Follow the principle of least privilege and grant only the read access required for the diagnostic system tables listed above. Do not grant `SUPER`, DDL, DML, user-management, or grant-management privileges. Where possible, restrict the account to trusted source addresses, use a unique strong password, and rotate it regularly. After provisioning the account, verify that it can read the required monitoring data but cannot modify application data or cluster configuration.
+Viewing other users' active sessions also requires TiDB's global `PROCESS` privilege. Without it, `CLUSTER_PROCESSLIST` normally shows only the monitoring account's own sessions and `LONG QUERY` can misleadingly appear as zero. Exact privileges vary by TiDB version and policy. Do not grant `SUPER`, DDL, DML, user-management, or grant-management privileges, and verify that the account cannot modify application data or cluster configuration.
 
 ## Command-line Options
 
@@ -87,6 +95,12 @@ Exact privileges vary by TiDB version and cluster security policy. Follow the pr
 | `-m` | same | Shorthand for `--prometheus` |
 | `-u` | `TITOP_MYSQL_USER` | TiDB SQL user |
 | `-p` | `TITOP_MYSQL_PASSWORD` | TiDB SQL password |
+| `--mysql-address` | auto-discovered `:4000` | Comma-separated TiDB SQL `host:port` addresses |
+| `--mysql-tls` | `false` | Enable TiDB SQL TLS |
+| `--mysql-tls-ca` | `TITOP_MYSQL_TLS_CA` | SQL TLS CA PEM file |
+| `--mysql-tls-server-name` | `TITOP_MYSQL_TLS_SERVER_NAME` | Server name verified by SQL TLS |
+| `--cluster-label` | `TITOP_CLUSTER_LABEL` | Match the Prometheus `tidb_cluster` label |
+| `--output` | `text` | `text` or `json`; JSON is a one-shot snapshot |
 | `--interval` | `5s` | Refresh interval; minimum 1 second |
 | `--timeout` | `4s` | Timeout for one Prometheus/SQL collection cycle |
 | `--long-query-threshold` | `10s` | Long-running query threshold |
@@ -108,6 +122,10 @@ Set `NO_COLOR=1` to disable colors as well.
 | `k` | TiKV thread-pool CPU |
 | `s` | SQL types and active sessions |
 | `l` | Schema Load performance view |
+| `o` | Toggle Schema Overview/KV |
+| `w` | TiKV request-time view |
+| `e` | Collection errors and stale metrics |
+| `p` | Pause/resume refresh |
 | `o` | Toggle the Schema Overview and KV subviews |
 | `w` | TiKV request latency/load |
 | `p` | Pause or resume automatic refresh |
@@ -123,21 +141,21 @@ The first line shows cluster throughput, latency, connections, errors, component
 
 - `LONG QUERY`: non-Sleep rows in `CLUSTER_PROCESSLIST` whose elapsed time reaches the configured threshold.
 - `LONG TXN`: rows in `CLUSTER_TIDB_TRX` whose transaction duration reaches the configured threshold.
-- `TLS`: inter-component TLS configuration derived from `CLUSTER_CONFIG` for every TiDB, TiKV, and PD instance.
+- `CLUSTER TLS CFG`: inter-component TLS path configuration derived from `CLUSTER_CONFIG`. It is independent of TiTop's own `--mysql-tls` transport and does not validate files, certificate validity, or live connections.
 
 TLS status values:
 
 | Status | Color | Meaning |
 | --- | --- | --- |
-| `ON` | Green | CA, certificate, and private key are configured on all TiDB, TiKV, and PD instances |
-| `OFF` | Red | All relevant settings are empty |
+| `CONFIGURED` | Green | CA, certificate, and private-key paths are non-empty on every instance |
+| `EMPTY` | Red | All relevant settings are empty |
 | `INCONSISTENT` | Yellow | Configuration is incomplete or differs between components/instances |
 | `UNKNOWN` | Yellow | The query succeeded but returned insufficient configuration data |
 | `N/A` | Default | SQL credentials were not supplied, connection failed, or the query failed |
 
 ### Cluster Nodes
 
-Nodes are ordered with DOWN instances first, then by descending CPU. QPS applies only to TiDB, so TiKV and PD nodes display `-`. The node table no longer repeats versions; the consolidated cluster version appears after `NODES` in Cluster Activity. TiKV `LREAD/s` and `LWRITE/s` values come from `tikv_storage_command_total`; they represent logical storage command rates, not physical disk IOPS.
+Nodes are ordered with DOWN instances first, then by descending CPU. QPS applies only to TiDB, so TiKV and PD nodes display `-`. `READ CMD/s` and `WRITE CMD/s` come from `tikv_storage_command_total` and count categorized TiKV storage commands; they are not key, SQL, transaction, or physical-disk I/O counts.
 
 CPU is expressed relative to one core, so a multithreaded process can exceed 100%. RSS/HOST% depends on node_exporter host-memory metrics and displays `-` when no host can be matched.
 
@@ -174,7 +192,7 @@ The connection ID is highlighted in red when session memory reaches 100 MiB or d
 
 ### Schema Load
 
-With SQL credentials configured, press `l` to open the Schema Load view. TiTop reads cumulative counters from `CLUSTER_STATEMENTS_SUMMARY` across all TiDB instances and uses `CLUSTER_STATEMENTS_SUMMARY_HISTORY` to bridge summary refresh boundaries. It aggregates by instance, schema, and summary window, calculates interval deltas between consecutive snapshots, and displays the top 20 schemas ordered by `TIME LOAD`. An empty schema remains displayed as `(none)`, meaning that no default schema was selected when the SQL statement ran.
+With SQL credentials configured, press `l` to open the Schema Load view. TiTop reads cumulative counters from `CLUSTER_STATEMENTS_SUMMARY` across all TiDB instances and uses `CLUSTER_STATEMENTS_SUMMARY_HISTORY` to bridge summary refresh boundaries. It excludes `information_schema` so TiTop's own diagnostic SQL does not pollute the result. It aggregates by instance, schema, and summary window, calculates interval deltas between consecutive snapshots, and displays the top 20 schemas ordered by `TIME LOAD`. An empty schema remains displayed as `(none)`, meaning that no default schema was selected when the SQL statement ran.
 
 Press `o` to switch between two subviews:
 
@@ -188,9 +206,9 @@ KV subview colors use these thresholds: `MVCC AMP` is yellow at `2x` and red at 
 - Every metric uses the latest successful sample period shown as `INTERVAL` in the title; no value accumulates for the lifetime of the TiTop process.
 - `QPS` is the rate of all statements. `WRITE QPS` is the execution rate of `INSERT`, `UPDATE`, `DELETE`, and `REPLACE`, which is more reliable than an approximate TPS attributed by the default schema of `COMMIT` statements.
 - `AVG LAT` is the interval-weighted average latency. `TIME LOAD` is total schema execution time divided by interval duration; `1.00s/s` is approximately one continuously consumed execution-time core.
-- `ERR/s` and `ERR%` are the error rate per second and the interval error percentage. `PROC KEYS/s`, `WRITE KEYS/s`, `AFFECT ROWS/s`, `MEM/s`, and `DISK/s` are interval deltas divided by the actual sample duration.
+- `ERR/s` and `ERR%` are the error rate per second and interval error percentage. `PROC KEYS/s`, `WRITE KEYS/s`, and `AFFECT ROWS/s` are interval deltas divided by sample duration.
 - The first collection establishes a baseline, so load appears after the next refresh. Counter rollback, TiDB restart, or statement-summary reset never produces a negative delta and is reported as `RESET DETECTED`.
-- `MEM/s` and `DISK/s` multiply statement-summary average per-execution usage by interval executions and divide by duration. They represent SQL resource-consumption rates, not current resident memory or disk occupancy.
+- `AVG MEM/EXEC` and `AVG DISK/EXEC` are execution-weighted average per-statement memory and temporary-disk usage, not throughput or current occupancy.
 
 #### Schema QPS versus Cluster QPS
 
@@ -279,16 +297,13 @@ make release VERSION=0.9.0
 ./titop -m 10.0.0.10:9090 --plain --no-color
 ```
 
-`--once` exits non-zero when Prometheus queries fail. SQL-enhanced query failures are shown as `N/A` or an error in the relevant view without preventing Prometheus-backed views from working.
+`--once` exits non-zero when Prometheus or SQL-enhanced queries fail. Use `--output json` for scripts, inspections, and CI.
 
 ## Known Limitations
 
 - Prometheus Basic Auth, Bearer Token, client certificates, and custom CAs are not supported yet.
-- SQL-enhanced diagnostics always try TiDB port `4000`; there is no custom SQL port option yet.
-- The TiDB SQL client has no TLS/custom-CA options yet.
-- The supplied cluster name is display-only and does not add a Prometheus label filter.
 - Individual metrics or system tables can differ between TiDB/TiKV versions.
-- Wide tables require a wide terminal; long fields are truncated to preserve column alignment.
+- The display cluster name remains separate from filtering; explicitly use `--cluster-label` with shared Prometheus instances.
 
 ## Troubleshooting
 
@@ -298,11 +313,11 @@ Verify the host and port. `IP:port` is automatically prefixed with `http://`; HT
 
 ### SQL view reports a connection error
 
-Verify that Prometheus returns at least one UP TiDB instance, the TiTop host can reach port `4000`, credentials and diagnostic privileges are correct, and the cluster does not require SQL TLS that the client has not been configured to use.
+Verify that Prometheus returns an UP TiDB instance (or use `--mysql-address`), the address is reachable, credentials and `PROCESS`/diagnostic privileges are correct, and required SQL TLS options are configured.
 
 ### Metrics are zero or WARN is displayed
 
-Run the corresponding PromQL directly in Prometheus and verify that metric names and labels match the deployed TiDB/TiKV version. Independent query failures do not discard the rest of a snapshot.
+Press `e` to inspect errors and last-successful sample times. TiTop retains the most recent successful value for a failed metric and marks it stale.
 
 ### Colors or layout look wrong
 
@@ -324,9 +339,7 @@ Oracle ASH and wait events do not map directly to TiDB Prometheus metrics. TiTop
 
 ## Roadmap
 
-- Custom TiDB SQL port and TLS options.
 - Prometheus Basic Auth, Bearer Token, mTLS, and custom CA support.
-- Filtering shared Prometheus instances by the `tidb_cluster` label.
 - TiKV hotspot, Region, Raft, disk, and PD scheduling views.
 - Interactive sorting/filtering and configurable session-resource thresholds.
 

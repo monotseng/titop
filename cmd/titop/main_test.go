@@ -53,6 +53,20 @@ func TestParsePrometheusSpec(t *testing.T) {
 	}
 }
 
+func TestParseSQLAddresses(t *testing.T) {
+	got, err := parseSQLAddresses("tidb-2:4400, [2001:db8::1]:4000,tidb-2:4400")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"tidb-2:4400", "[2001:db8::1]:4000"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("addresses = %#v, want %#v", got, want)
+	}
+	if _, err := parseSQLAddresses("tidb-without-port"); err == nil {
+		t.Fatal("address without port must fail")
+	}
+}
+
 func TestSplitSQLTypes(t *testing.T) {
 	rows := []monitor.Activity{{Name: "Select"}, {Name: "Commit"}, {Name: "CreateTable"}, {Name: "Show"}, {Name: "Rollback"}, {Name: "other"}}
 	dml, ddl, admin, other := splitSQLTypes(rows)

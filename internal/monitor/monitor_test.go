@@ -3,12 +3,32 @@ package monitor
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"titop/internal/prometheus"
 )
 
 type nodeQuerier struct{}
+
+type recordingQuerier struct {
+	mu    sync.Mutex
+	calls []string
+	fail  bool
+}
+
+func (q *recordingQuerier) Query(_ context.Context, query string) ([]prometheus.Sample, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.calls = append(q.calls, query)
+	if q.fail {
+		return nil, context.DeadlineExceeded
+	}
+	if query == clusterQueries[0].query {
+		return []prometheus.Sample{{Value: 42}}, nil
+	}
+	return nil, nil
+}
 
 func (nodeQuerier) Query(_ context.Context, query string) ([]prometheus.Sample, error) {
 	switch {
@@ -32,7 +52,7 @@ func (nodeQuerier) Query(_ context.Context, query string) ([]prometheus.Sample, 
 		return []prometheus.Sample{{Metric: map[string]string{"type": "Get"}, Value: 0.08}}, nil
 	case strings.Contains(query, `name=~"unified_read_po.*"`):
 		return []prometheus.Sample{{Metric: map[string]string{"instance": "tikv-up:20180"}, Value: 1.1}}, nil
-	case strings.Contains(query, `name=~"raftstore_.*"`):
+	case strings.Contains(query, `name=~"(raftstore|rs|rfstore)_.*"`):
 		return []prometheus.Sample{{Metric: map[string]string{"instance": "tikv-up:20180"}, Value: 2.2}}, nil
 	case strings.Contains(query, `name=~"apply_.*"`):
 		return []prometheus.Sample{{Metric: map[string]string{"instance": "tikv-up:20180"}, Value: 3.3}}, nil
@@ -89,6 +109,46 @@ func TestTPSExcludesInternalTransactions(t *testing.T) {
 		return
 	}
 	t.Fatal("TPS query is missing")
+}
+
+func TestTiDBMetricSelectors(t *testing.T) {
+	if got := addClusterLabel(`sum(rate(metric_name{scope="false"}[1m]))`, "metric_name", "prod-a"); got != `sum(rate(metric_name{tidb_cluster="prod-a",scope="false"}[1m]))` {
+		t.Fatalf("selector injection = %q", got)
+	}
+	if got := addClusterLabel(`sum(metric_name)`, "metric_name", "prod-a"); got != `sum(metric_name{tidb_cluster="prod-a"})` {
+		t.Fatalf("bare metric injection = %q", got)
+	}
+	for _, def := range tikvQueries {
+		if def.name == "raftstore_cpu" && !strings.Contains(def.query, "rfstore") {
+			t.Fatalf("Raft Store query lacks current thread aliases: %s", def.query)
+		}
+	}
+	for _, def := range activityQueries {
+		if strings.HasPrefix(def.name, "request_") && (!strings.Contains(def.query, `store!="0"`) || !strings.Contains(def.query, `scope="false"`)) {
+			t.Fatalf("TiKV request selectors are inconsistent: %s", def.query)
+		}
+	}
+}
+
+func TestCollectorUsesViewOptionsAndStaleCache(t *testing.T) {
+	querier := &recordingQuerier{}
+	collector := NewCollector(querier)
+	first := collector.Collect(context.Background(), CollectOptions{})
+	if first.QPS != 42 {
+		t.Fatalf("QPS = %v, want 42", first.QPS)
+	}
+	for _, query := range querier.calls {
+		if query == activityQueries[0].query || strings.Contains(query, "tikv_thread_cpu_seconds_total") || strings.Contains(query, "tikv_storage_command_total") || strings.Contains(query, "tidb_tikvclient_request_seconds") {
+			t.Fatalf("disabled view-specific query was collected: %s", query)
+		}
+	}
+	querier.mu.Lock()
+	querier.fail = true
+	querier.mu.Unlock()
+	second := collector.Collect(context.Background(), CollectOptions{})
+	if second.QPS != 42 || second.Stale["cluster/qps"].IsZero() {
+		t.Fatalf("cached QPS was not retained: %#v", second)
+	}
 }
 
 func TestNodesAreRoleAwareAndDownFirst(t *testing.T) {

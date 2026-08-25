@@ -13,11 +13,11 @@ TiTop 适合日常巡检、故障现场观察、压测监控和远程终端使�
 
 - 集群活动：QPS、事务完成速率（TPS）、P99、连接数、活跃数、错误率及 TiDB/TiKV/PD 在线节点数。
 - 当前异常：长查询、长事务和 TiDB 组件间 TLS 状态。
-- 节点视图：角色、状态、版本、运行时间、QPS、连接、CPU、RSS、主机内存及 TiKV 逻辑读写 OPS。
+- 节点视图：角色、状态、版本、运行时间、QPS、连接、CPU、RSS、主机内存及 TiKV 读写命令速率。
 - TiKV 请求：OPS、平均延迟、P99 延迟和每秒累计时间负载。
 - TiKV 线程池：Unified Read、Raft Store、Async Apply、gRPC Poll、Storage Read 和 GC Worker CPU。
 - SQL 类型：DML/事务、DDL、管理和其他操作四栏展示。
-- 活跃会话：实例、连接 ID、短 `DIGEST_ID`、用户、来源、数据库、Command、State、执行时间、近期摘要统计、内存、磁盘临时空间及 SQL 文本。
+- 活跃会话：实例、连接 ID、短 `DIGEST_ID`、用户、来源、数据库、Command、State、执行时间、当前摘要窗口统计、内存、磁盘临时空间及 SQL 文本。
 - 交互刷新：页面切换、暂停、手动刷新、纯文本和单次快照。
 
 ## 环境要求
@@ -25,9 +25,9 @@ TiTop 适合日常巡检、故障现场观察、压测监控和远程终端使�
 - Linux：交互式终端依赖 Linux TTY；其他平台可以使用 `--once` 或 `--plain`。
 - Go 1.23 或更高版本：仅从源码构建时需要。
 - 网络连通性：运行 TiTop 的主机需要访问 Prometheus HTTP API。
-- 可选 SQL 连通性：使用 `-u/-p` 时，需要访问 TiDB 标准 SQL 端口 `4000`。
+- 可选 SQL 连通性：使用 `-u/-p` 时，需要访问自动发现的 `4000` 端口或 `--mysql-address`。
 
-TiTop 当前会从 Prometheus 返回的 UP 状态 TiDB 实例中提取主机地址，将端口替换为 `4000`，然后按地址顺序连接第一个可用实例。因此，使用非标准 TiDB SQL 端口的集群暂不支持 SQL 增强功能。
+默认情况下 TiTop 从 Prometheus 返回的 UP TiDB 实例中提取主机并尝试端口 `4000`；非标准端口、代理或 Kubernetes Service 可通过 `--mysql-address` 指定。
 
 ## 快速开始
 
@@ -50,7 +50,7 @@ TiTop 当前会从 Prometheus 返回的 UP 状态 TiDB 实例中提取主机地�
 ./titop -m production@http://10.0.0.10:9090
 ```
 
-未指定集群名时显示 `unknown`。集群名仅用于展示，不会自动转换为 Prometheus 的 `tidb_cluster` 标签过滤条件；建议每次连接只包含目标集群数据的 Prometheus。
+未指定集群名时显示 `unknown`。集群名仅用于展示；共享 Prometheus 可另外传入 `--cluster-label production`，为所有 TiDB 指标添加 `tidb_cluster="production"` 过滤条件。
 
 ### 启用 SQL 增强功能
 
@@ -67,6 +67,14 @@ export TITOP_MYSQL_PASSWORD='password'
 ./titop
 ```
 
+集群要求加密 SQL 连接时，可指定自定义地址和 CA：
+
+```bash
+./titop -m production@10.0.0.10:9090 -u monitor \
+  --mysql-address tidb.example.com:4000 --mysql-tls \
+  --mysql-tls-ca /etc/titop/ca.pem --mysql-tls-server-name tidb.example.com
+```
+
 `-u` 和 `-p` 必须同时提供。数据库账号需要能够读取以下系统表：
 
 - `INFORMATION_SCHEMA.CLUSTER_PROCESSLIST`
@@ -77,7 +85,7 @@ export TITOP_MYSQL_PASSWORD='password'
 > [!WARNING]
 > **不要使用 `root` 用户或其他高权限管理账号运行 TiTop。** 请创建专用的只读监控账号，避免因凭据泄露、误操作或工具运行环境被入侵而危及整个集群。
 
-实际所需权限会因 TiDB 版本和集群安全策略而异。请遵循最小权限原则，仅授予上述诊断系统表所需的读取权限；不要授予 `SUPER`、DDL、DML、用户管理或授权管理权限。建议同时限制该账号允许登录的来源地址，使用独立的强密码并定期轮换。完成授权后，应先验证账号只能读取监控所需信息，不能修改业务数据或集群配置。
+要查看其他用户的活跃会话，TiDB 还要求账号拥有全局 `PROCESS` 权限；没有该权限时，`CLUSTER_PROCESSLIST` 通常只返回当前账号自己的会话，可能使 `LONG QUERY` 错误显示为零。实际所需权限会因 TiDB 版本和集群安全策略而异。请遵循最小权限原则，不要授予 `SUPER`、DDL、DML、用户管理或授权管理权限，并验证该账号不能修改业务数据或集群配置。
 
 ## 命令行参数
 
@@ -87,6 +95,12 @@ export TITOP_MYSQL_PASSWORD='password'
 | `-m` | 同上 | `--prometheus` 的简写 |
 | `-u` | `TITOP_MYSQL_USER` | TiDB SQL 用户名 |
 | `-p` | `TITOP_MYSQL_PASSWORD` | TiDB SQL 密码 |
+| `--mysql-address` | 自动发现 `:4000` | 逗号分隔的 TiDB SQL `host:port` 地址 |
+| `--mysql-tls` | `false` | 启用 TiDB SQL TLS |
+| `--mysql-tls-ca` | `TITOP_MYSQL_TLS_CA` | SQL TLS CA PEM 文件 |
+| `--mysql-tls-server-name` | `TITOP_MYSQL_TLS_SERVER_NAME` | SQL TLS 证书服务器名 |
+| `--cluster-label` | `TITOP_CLUSTER_LABEL` | 过滤 Prometheus 的 `tidb_cluster` 标签 |
+| `--output` | `text` | 输出格式：`text` 或 `json`；JSON 自动单次退出 |
 | `--interval` | `5s` | 自动刷新间隔，最小 1 秒 |
 | `--timeout` | `4s` | 单轮 Prometheus/SQL 查询超时 |
 | `--long-query-threshold` | `10s` | 当前长查询判定阈值 |
@@ -108,6 +122,10 @@ export TITOP_MYSQL_PASSWORD='password'
 | `k` | TiKV 线程池 CPU |
 | `s` | SQL 类型和活跃会话 |
 | `l` | Schema Load 性能面板 |
+| `o` | 切换 Schema Overview/KV |
+| `w` | TiKV 请求耗时 |
+| `e` | 采集错误和陈旧指标详情 |
+| `p` | 暂停或继续刷新 |
 | `o` | 在 Schema Overview 和 KV 子视图间切换 |
 | `w` | TiKV 请求耗时 |
 | `p` | 暂停或继续自动刷新 |
@@ -123,21 +141,21 @@ export TITOP_MYSQL_PASSWORD='password'
 
 - `LONG QUERY`：`CLUSTER_PROCESSLIST` 中非 Sleep 且运行时间达到阈值的会话数量。
 - `LONG TXN`：`CLUSTER_TIDB_TRX` 中持续时间达到阈值的事务数量。
-- `CLUSTER TLS`：通过 `CLUSTER_CONFIG` 综合检查 TiDB、TiKV 和 PD 的组件间 TLS 配置。
+- `CLUSTER TLS CFG`：通过 `CLUSTER_CONFIG` 检查 TiDB、TiKV 和 PD 的组件间 TLS 路径配置。它与 TiTop 自身的 `--mysql-tls` 传输加密相互独立，也不验证文件、证书有效期或实际连接状态。
 
 TLS 状态含义：
 
 | 状态 | 颜色 | 含义 |
 | --- | --- | --- |
-| `ON` | 绿色 | 所有 TiDB、TiKV、PD 实例的 CA、证书和私钥配置完整 |
-| `OFF` | 红色 | 所有相关配置均为空 |
+| `CONFIGURED` | 绿色 | 所有 TiDB、TiKV、PD 实例的 CA、证书和私钥路径均非空 |
+| `EMPTY` | 红色 | 所有相关配置均为空 |
 | `INCONSISTENT` | 黄色 | 组件或实例间配置不一致，或证书配置不完整 |
 | `UNKNOWN` | 黄色 | 查询成功，但没有返回足够配置项 |
 | `N/A` | 默认色 | 未提供 SQL 凭据、连接失败或查询失败 |
 
 ### All Cluster Nodes
 
-节点按 DOWN 优先、CPU 降序排列。QPS 仅适用于 TiDB，因此 TiKV 和 PD 节点显示 `-`。节点表不再重复展示版本，集群版本统一显示在 Cluster Activity 的 `NODES` 后面。TiKV 的 `LREAD/s` 和 `LWRITE/s` 来源于 `tikv_storage_command_total`，表示逻辑存储命令速率，不是物理磁盘 IOPS。
+节点按 DOWN 优先、CPU 降序排列。QPS 仅适用于 TiDB，因此 TiKV 和 PD 节点显示 `-`。`READ CMD/s` 和 `WRITE CMD/s` 来源于 `tikv_storage_command_total`，表示按类型归类的 TiKV storage command 次数；它们不是 key 数、SQL 数、事务数或物理磁盘 IOPS。
 
 CPU 以单核为 100%：多线程进程可能超过 100%。RSS/HOST% 依赖 node_exporter 的主机内存指标；无法匹配主机时显示 `-`。
 
@@ -174,7 +192,7 @@ SQL 页面不会重复展示 TOP 5 TiKV Request，以便为 SQL 信息保留更�
 
 ### Schema Load
 
-提供 SQL 凭据后，按 `l` 可打开 Schema Load 面板。TiTop 从 `CLUSTER_STATEMENTS_SUMMARY` 读取集群各 TiDB 实例的累计计数，并结合 `CLUSTER_STATEMENTS_SUMMARY_HISTORY` 衔接 summary 刷新窗口。数据先按实例、Schema 和 summary 窗口聚合，再通过相邻快照差值计算最近刷新区间的负载，默认按 `TIME LOAD` 降序显示 Top 20 Schema。空 Schema 保持显示为 `(none)`，表示执行 SQL 时没有选定默认 Schema。
+提供 SQL 凭据后，按 `l` 可打开 Schema Load 面板。TiTop 从 `CLUSTER_STATEMENTS_SUMMARY` 读取集群各 TiDB 实例的累计计数，并结合 `CLUSTER_STATEMENTS_SUMMARY_HISTORY` 衔接 summary 刷新窗口。为避免 TiTop 自身诊断 SQL 污染结果，面板排除 `information_schema`。数据先按实例、Schema 和 summary 窗口聚合，再通过相邻快照差值计算最近刷新区间的负载，默认按 `TIME LOAD` 降序显示 Top 20 Schema。空 Schema 保持显示为 `(none)`，表示执行 SQL 时没有选定默认 Schema。
 
 按 `o` 可在两个子视图间切换：
 
@@ -188,9 +206,9 @@ KV 子视图颜色阈值：`MVCC AMP` 达到 `2x` 显示黄色、达到 `10x` �
 - 面板全部指标采用标题中 `INTERVAL` 标明的最近一次有效采样区间，不使用 TiTop 进程运行期累计值。
 - `QPS` 是全部 SQL 执行速率；`WRITE QPS` 是 `INSERT`、`UPDATE`、`DELETE` 和 `REPLACE` 的执行速率。它比按默认 Schema 归属 `COMMIT` 得出的近似 TPS 更可靠。
 - `AVG LAT` 是区间加权平均延迟；`TIME LOAD` 是 Schema 总执行时间除以区间时长，`1.00s/s` 约等于持续消耗一个执行时间核。
-- `ERR/s` 和 `ERR%` 分别表示每秒错误数和区间错误比例；`PROC KEYS/s`、`WRITE KEYS/s`、`AFFECT ROWS/s`、`MEM/s` 和 `DISK/s` 均为区间增量除以实际采样时长。
+- `ERR/s` 和 `ERR%` 分别表示每秒错误数和区间错误比例；`PROC KEYS/s`、`WRITE KEYS/s` 和 `AFFECT ROWS/s` 为区间增量除以实际采样时长。
 - 第一次采集只建立基线，下一次刷新开始显示负载。计数器回退、TiDB 重启或 summary 清空时不会产生负增量，并显示 `RESET DETECTED`。
-- `MEM/s` 和 `DISK/s` 由 statement summary 的平均单次用量乘以区间执行次数后再除以时长，表示 SQL 资源消耗速率，不代表当前驻留内存或磁盘占用。
+- `AVG MEM/EXEC` 和 `AVG DISK/EXEC` 是区间内按执行次数加权的平均单次 SQL 内存及临时磁盘用量，不是吞吐或当前占用。
 
 #### Schema QPS 与 Cluster QPS
 
@@ -281,16 +299,13 @@ make release VERSION=0.9.0
 ./titop -m 10.0.0.10:9090 --plain --no-color
 ```
 
-`--once` 在 Prometheus 查询出现错误时以非零状态退出。SQL 增强查询失败会在对应区域显示 `N/A` 或错误信息，但不会阻止 Prometheus 页面继续工作。
+`--once` 在 Prometheus 或 SQL 增强查询出现错误时以非零状态退出。`--output json` 可供脚本、巡检和 CI 使用。
 
 ## 已知限制
 
 - Prometheus 当前不支持 Basic Auth、Bearer Token、客户端证书或自定义 CA。
-- SQL 增强功能固定尝试 TiDB 端口 `4000`，尚无自定义 SQL 端口参数。
-- TiDB SQL 客户端当前未提供 TLS/自定义 CA 参数。
-- 指定的集群名只用于展示，不会自动添加 Prometheus 标签过滤器。
 - 不同 TiDB/TiKV 版本可能缺少个别指标或系统表；独立查询失败不会影响其他 Prometheus 指标。
-- 宽表需要较宽终端；字段过长时会按列宽截断。
+- 集群展示名仍不自动充当标签过滤器；共享 Prometheus 请显式传入 `--cluster-label`。
 
 ## 故障排查
 
@@ -303,13 +318,13 @@ make release VERSION=0.9.0
 确认：
 
 1. Prometheus 返回了 UP 状态的 TiDB 实例。
-2. 运行 TiTop 的主机能访问这些实例的 `4000` 端口。
+2. 运行 TiTop 的主机能访问自动发现的 `4000` 端口或 `--mysql-address`。
 3. 用户名、密码和系统表权限正确。
-4. 集群没有要求当前客户端尚未配置的 SQL TLS。
+4. 集群要求 TLS 时已配置 `--mysql-tls`、CA 和正确的服务器名。
 
 ### 指标为零或页面底部出现 WARN
 
-先在 Prometheus 中直接执行相应 PromQL，确认指标名称和标签与当前 TiDB 版本一致。TiTop 会并发执行独立查询；某项失败不会丢弃整张快照。
+按 `e` 查看具体错误和最后成功采样时间。TiTop 会保留失败指标的最近成功值，并对陈旧数据进行标记。
 
 ### 终端颜色或布局异常
 
@@ -331,9 +346,7 @@ Oracle 的 ASH 和等待事件无法直接映射到 TiDB Prometheus 指标。TiT
 
 ## Roadmap
 
-- 自定义 TiDB SQL 端口和 TLS 参数。
 - Prometheus Basic Auth、Bearer Token、mTLS 和自定义 CA。
-- 按 Prometheus `tidb_cluster` 标签过滤共享监控实例。
 - TiKV 热点、Region、Raft、磁盘和 PD 调度视图。
 - 交互式排序、过滤和可配置会话资源阈值。
 

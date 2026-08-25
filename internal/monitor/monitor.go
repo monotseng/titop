@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,30 @@ type Snapshot struct {
 	SQLTypes                                      []Activity
 	Requests                                      []RequestStat
 	Errors                                        []string
+	Stale                                         map[string]time.Time
+}
+
+type CollectOptions struct {
+	ClusterLabel                                string
+	LogicalOPS, TiKVThreads, SQLTypes, Requests bool
+}
+
+type cachedSamples struct {
+	samples []prometheus.Sample
+	at      time.Time
+}
+
+// Collector retains the last successful result of each Prometheus query so a
+// transient failure can be shown explicitly without replacing metrics by zero.
+type Collector struct {
+	q      Querier
+	cache  map[string]cachedSamples
+	errors map[string]string
+	stale  map[string]time.Time
+}
+
+func NewCollector(q Querier) *Collector {
+	return &Collector{q: q, cache: make(map[string]cachedSamples), errors: make(map[string]string), stale: make(map[string]time.Time)}
 }
 
 type metricDef struct{ name, query string }
@@ -79,7 +104,7 @@ var instanceQueries = []metricDef{
 var tikvQueries = []metricDef{
 	{"status", `max by (instance) (up{job=~"tikv|.*-tikv"})`},
 	{"unified_cpu", `sum(rate(tikv_thread_cpu_seconds_total{name=~"unified_read_po.*"}[1m])) by (instance)`},
-	{"raftstore_cpu", `sum(rate(tikv_thread_cpu_seconds_total{name=~"raftstore_.*"}[1m])) by (instance)`},
+	{"raftstore_cpu", `sum(rate(tikv_thread_cpu_seconds_total{name=~"(raftstore|rs|rfstore)_.*"}[1m])) by (instance)`},
 	{"apply_cpu", `sum(rate(tikv_thread_cpu_seconds_total{name=~"apply_.*"}[1m])) by (instance)`},
 	{"grpc_cpu", `sum(rate(tikv_thread_cpu_seconds_total{name=~"grpc-server-.*|grpc_server_.*|grpc-poll.*"}[1m])) by (instance)`},
 	{"storage_read_cpu", `sum(rate(tikv_thread_cpu_seconds_total{name=~"store-read-.*|store_read_.*|storage-read-.*"}[1m])) by (instance)`},
@@ -92,31 +117,60 @@ var hostQueries = []metricDef{
 
 var activityQueries = []metricDef{
 	{"sql", `sum by (type) (rate(tidb_executor_statement_total[1m]))`},
-	{"request_ops", `sum by (type) (rate(tidb_tikvclient_request_seconds_count[1m]))`},
-	{"request_load", `sum by (type) (rate(tidb_tikvclient_request_seconds_sum[1m]))`},
-	{"request_p99", `histogram_quantile(0.99, sum by (type, le) (rate(tidb_tikvclient_request_seconds_bucket[5m])))`},
+	{"request_ops", `sum by (type) (rate(tidb_tikvclient_request_seconds_count{store!="0",scope="false"}[1m]))`},
+	{"request_load", `sum by (type) (rate(tidb_tikvclient_request_seconds_sum{store!="0",scope="false"}[1m]))`},
+	{"request_p99", `histogram_quantile(0.99, sum by (type, le) (rate(tidb_tikvclient_request_seconds_bucket{store!="0",scope="false"}[5m])))`},
 }
 
 func Collect(ctx context.Context, q Querier) Snapshot {
-	s := Snapshot{At: time.Now()}
+	options := CollectOptions{LogicalOPS: true, TiKVThreads: true, SQLTypes: true, Requests: true}
+	return NewCollector(q).Collect(ctx, options)
+}
+
+func (c *Collector) Collect(ctx context.Context, options CollectOptions) Snapshot {
+	s := Snapshot{At: time.Now(), Stale: make(map[string]time.Time)}
 	type result struct {
 		def     metricDef
 		samples []prometheus.Sample
 		err     error
 		kind    string
+		key     string
 	}
-	ch := make(chan result, len(clusterQueries)+len(instanceQueries)+len(tikvQueries)+len(hostQueries)+len(activityQueries))
-	var wg sync.WaitGroup
-	for _, group := range []struct {
+	instancesDefs := instanceQueries
+	if !options.LogicalOPS {
+		instancesDefs = withoutMetrics(instancesDefs, "logical_reads", "logical_writes")
+	}
+	activities := activityQueries
+	if !options.SQLTypes {
+		activities = withoutMetrics(activities, "sql")
+	}
+	if !options.Requests {
+		activities = withoutMetrics(activities, "request_ops", "request_load", "request_p99")
+	}
+	groups := []struct {
 		defs []metricDef
 		kind string
-	}{{clusterQueries, "cluster"}, {instanceQueries, "instance"}, {tikvQueries, "tikv"}, {hostQueries, "host"}, {activityQueries, "activity"}} {
+	}{{clusterQueries, "cluster"}, {instancesDefs, "instance"}, {hostQueries, "host"}, {activities, "activity"}}
+	if options.TiKVThreads {
+		groups = append(groups, struct {
+			defs []metricDef
+			kind string
+		}{tikvQueries, "tikv"})
+	}
+	total := 0
+	for _, group := range groups {
+		total += len(group.defs)
+	}
+	ch := make(chan result, total)
+	var wg sync.WaitGroup
+	for _, group := range groups {
 		for _, d := range group.defs {
 			wg.Add(1)
 			go func(d metricDef, kind string) {
 				defer wg.Done()
-				v, e := q.Query(ctx, d.query)
-				ch <- result{d, v, e, kind}
+				query := addClusterLabel(d.query, metricName(kind, d.name), options.ClusterLabel)
+				v, e := c.q.Query(ctx, query)
+				ch <- result{def: d, samples: v, err: e, kind: kind, key: kind + "/" + d.name}
 			}(d, group.kind)
 		}
 	}
@@ -127,8 +181,17 @@ func Collect(ctx context.Context, q Querier) Snapshot {
 	requests := map[string]*RequestStat{}
 	for r := range ch {
 		if r.err != nil {
-			s.Errors = append(s.Errors, r.def.name+": "+r.err.Error())
-			continue
+			c.errors[r.key] = r.err.Error()
+			cached, found := c.cache[r.key]
+			if !found {
+				continue
+			}
+			r.samples = cached.samples
+			c.stale[r.key] = cached.at
+		} else {
+			c.cache[r.key] = cachedSamples{samples: r.samples, at: s.At}
+			delete(c.errors, r.key)
+			delete(c.stale, r.key)
 		}
 		if r.kind == "instance" {
 			for _, sample := range r.samples {
@@ -272,6 +335,12 @@ func Collect(ctx context.Context, q Querier) Snapshot {
 			s.PDUp = int(v)
 		}
 	}
+	for key, message := range c.errors {
+		s.Errors = append(s.Errors, key+": "+message)
+	}
+	for key, at := range c.stale {
+		s.Stale[key] = at
+	}
 	for _, row := range instances {
 		if row.Status == "" {
 			row.Status = "UNKNOWN"
@@ -318,6 +387,65 @@ func Collect(ctx context.Context, q Querier) Snapshot {
 	})
 	sort.Strings(s.Errors)
 	return s
+}
+
+func withoutMetrics(defs []metricDef, names ...string) []metricDef {
+	excluded := make(map[string]bool, len(names))
+	for _, name := range names {
+		excluded[name] = true
+	}
+	out := make([]metricDef, 0, len(defs))
+	for _, def := range defs {
+		if !excluded[def.name] {
+			out = append(out, def)
+		}
+	}
+	return out
+}
+
+func metricName(kind, name string) string {
+	if kind == "cluster" {
+		return map[string]string{
+			"qps": "tidb_executor_statement_total", "tps": "tidb_session_transaction_duration_seconds_count",
+			"p99": "tidb_server_handle_query_duration_seconds_bucket", "connections": "tidb_server_connections",
+			"active": "tidb_server_tokens", "errors": "tidb_server_execute_error_total",
+			"tidb_up": "up", "tikv_up": "up", "pd_up": "up",
+		}[name]
+	}
+	if kind == "instance" {
+		return map[string]string{
+			"status_tidb": "up", "status_tikv": "up", "status_pd": "up",
+			"qps": "tidb_executor_statement_total", "connections": "tidb_server_connections", "active": "tidb_server_tokens",
+			"cpu": "process_cpu_seconds_total", "memory": "process_resident_memory_bytes", "uptime": "process_start_time_seconds",
+			"version_tidb": "tidb_server_info", "version_tikv": "tikv_server_info", "version_pd": "pd_server_info",
+			"logical_reads": "tikv_storage_command_total", "logical_writes": "tikv_storage_command_total",
+		}[name]
+	}
+	if kind == "tikv" {
+		if name == "status" {
+			return "up"
+		}
+		return "tikv_thread_cpu_seconds_total"
+	}
+	if kind == "host" {
+		return "node_memory_MemTotal_bytes"
+	}
+	return map[string]string{
+		"sql": "tidb_executor_statement_total", "request_ops": "tidb_tikvclient_request_seconds_count",
+		"request_load": "tidb_tikvclient_request_seconds_sum", "request_p99": "tidb_tikvclient_request_seconds_bucket",
+	}[name]
+}
+
+func addClusterLabel(query, metric, value string) string {
+	if value == "" || metric == "" {
+		return query
+	}
+	matcher := `tidb_cluster=` + strconv.Quote(value)
+	withSelector := metric + "{"
+	if strings.Contains(query, withSelector) {
+		return strings.ReplaceAll(query, withSelector, metric+"{"+matcher+",")
+	}
+	return strings.ReplaceAll(query, metric, metric+"{"+matcher+"}")
 }
 
 func totalThreadCPU(row TiKVInstance) float64 {

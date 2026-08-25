@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -36,5 +37,19 @@ func TestQuery(t *testing.T) {
 func TestNewRejectsInvalidURL(t *testing.T) {
 	if _, err := New("localhost:9090", time.Second); err == nil {
 		t.Fatal("expected invalid URL error")
+	}
+}
+
+func TestQueryRejectsOversizedResponse(t *testing.T) {
+	c, err := New("http://prometheus:9090", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		body := bytes.NewReader(make([]byte, maxResponseBytes+1))
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(body)}, nil
+	})}
+	if _, err := c.Query(context.Background(), "up"); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized response error = %v", err)
 	}
 }

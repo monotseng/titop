@@ -2,10 +2,13 @@ package tidbsql
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -54,14 +57,43 @@ type Client struct {
 	timeout        time.Duration
 	db             *sql.DB
 	address        string
+	addresses      []string
+	tlsConfig      *tls.Config
+}
+
+type Options struct {
+	Addresses     []string
+	TLS           bool
+	TLSCA         string
+	TLSServerName string
 }
 
 type tlsConfig struct {
 	component, instance, key, value string
 }
 
-func New(user, password string, timeout time.Duration) *Client {
-	return &Client{user: user, password: password, timeout: timeout}
+func New(user, password string, timeout time.Duration, options Options) (*Client, error) {
+	client := &Client{user: user, password: password, timeout: timeout, addresses: options.Addresses}
+	if !options.TLS && options.TLSCA == "" && options.TLSServerName == "" {
+		return client, nil
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: options.TLSServerName}
+	if options.TLSCA != "" {
+		pem, err := os.ReadFile(options.TLSCA)
+		if err != nil {
+			return nil, fmt.Errorf("read MySQL TLS CA: %w", err)
+		}
+		roots, err := x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("MySQL TLS CA %q contains no certificates", options.TLSCA)
+		}
+		config.RootCAs = roots
+	}
+	client.tlsConfig = config
+	return client, nil
 }
 
 func (c *Client) Close() error {
@@ -85,12 +117,24 @@ func (c *Client) Connect(ctx context.Context, instances []monitor.Instance) erro
 		c.db, c.address = nil, ""
 	}
 
-	addresses := sqlAddresses(instances)
+	addresses := append([]string(nil), c.addresses...)
+	if len(addresses) == 0 {
+		addresses = sqlAddresses(instances)
+	}
 	if len(addresses) == 0 {
 		return fmt.Errorf("Prometheus did not return any UP TiDB instances")
 	}
 	var failures []string
-	for _, address := range addresses {
+	for index, address := range addresses {
+		attemptCtx := ctx
+		cancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := len(addresses) - index
+			budget := time.Until(deadline) / time.Duration(remaining)
+			if budget > 0 {
+				attemptCtx, cancel = context.WithTimeout(ctx, budget)
+			}
+		}
 		cfg := mysql.NewConfig()
 		cfg.User = c.user
 		cfg.Passwd = c.password
@@ -101,10 +145,16 @@ func (c *Client) Connect(ctx context.Context, instances []monitor.Instance) erro
 		cfg.Timeout = c.timeout
 		cfg.ReadTimeout = c.timeout
 		cfg.WriteTimeout = c.timeout
-		db, err := sql.Open("mysql", cfg.FormatDSN())
-		if err == nil {
-			err = db.PingContext(ctx)
+		if c.tlsConfig != nil {
+			cfg.TLS = c.tlsConfig.Clone()
 		}
+		connector, err := mysql.NewConnector(cfg)
+		var db *sql.DB
+		if err == nil {
+			db = sql.OpenDB(connector)
+			err = db.PingContext(attemptCtx)
+		}
+		cancel()
 		if err == nil {
 			c.db, c.address = db, address
 			return nil
@@ -140,7 +190,7 @@ func sqlAddresses(instances []monitor.Instance) []string {
 }
 
 const activeSessionsQuery = `
-SELECT p.INSTANCE, p.ID, p.USER, p.HOST, COALESCE(p.DB, ''), p.COMMAND,
+/* titop */ SELECT p.INSTANCE, p.ID, p.USER, p.HOST, COALESCE(p.DB, ''), p.COMMAND,
        p.TIME, COALESCE(p.STATE, ''), COALESCE(p.INFO, ''), COALESCE(p.DIGEST, ''),
        COALESCE(p.MEM, 0), COALESCE(p.DISK, 0),
        COALESCE(s.EXEC_COUNT, 0), COALESCE(s.AVG_LATENCY, 0)
@@ -152,6 +202,7 @@ LEFT JOIN (
     GROUP BY INSTANCE, DIGEST
 ) AS s ON s.INSTANCE = p.INSTANCE AND s.DIGEST = p.DIGEST
 WHERE p.COMMAND <> 'Sleep' AND p.ID <> CONNECTION_ID()
+  AND COALESCE(p.INFO, '') NOT LIKE '/* titop */%'
 ORDER BY p.TIME DESC`
 
 func (c *Client) ActiveSessions(ctx context.Context) ([]Session, error) {
@@ -182,7 +233,7 @@ func (c *Client) ActiveSessions(ctx context.Context) ([]Session, error) {
 }
 
 const schemaSummaryQuery = `
-SELECT INSTANCE, COALESCE(NULLIF(SCHEMA_NAME, ''), '(none)'), SUMMARY_BEGIN_TIME,
+/* titop */ SELECT INSTANCE, COALESCE(NULLIF(SCHEMA_NAME, ''), '(none)'), SUMMARY_BEGIN_TIME,
        SUM(EXEC_COUNT),
        SUM(CASE WHEN UPPER(STMT_TYPE) IN ('INSERT', 'UPDATE', 'DELETE', 'REPLACE')
                 THEN EXEC_COUNT ELSE 0 END),
@@ -207,6 +258,7 @@ FROM (
     FROM information_schema.CLUSTER_STATEMENTS_SUMMARY_HISTORY
     WHERE SUMMARY_END_TIME >= DATE_SUB(NOW(), INTERVAL ? SECOND)
 ) AS summaries
+WHERE COALESCE(NULLIF(SCHEMA_NAME, ''), '(none)') <> 'information_schema'
 GROUP BY INSTANCE, COALESCE(NULLIF(SCHEMA_NAME, ''), '(none)'), SUMMARY_BEGIN_TIME`
 
 // SchemaSummary returns current counters plus any summary windows completed
@@ -261,7 +313,7 @@ func (c *Client) LongTransactionCount(ctx context.Context, threshold time.Durati
 		return 0, fmt.Errorf("TiDB SQL connection is not initialized")
 	}
 	const query = `
-SELECT COUNT(*)
+/* titop */ SELECT COUNT(*)
 FROM information_schema.CLUSTER_TIDB_TRX
 WHERE TIMESTAMPDIFF(SECOND, START_TIME, NOW()) >= ?`
 	var count int
@@ -275,7 +327,7 @@ func (c *Client) ClusterTLSStatus(ctx context.Context) (string, error) {
 	if c.db == nil {
 		return "N/A", fmt.Errorf("TiDB SQL connection is not initialized")
 	}
-	const query = "SELECT TYPE, INSTANCE, `KEY`, COALESCE(VALUE, '') " +
+	const query = "/* titop */ SELECT TYPE, INSTANCE, `KEY`, COALESCE(VALUE, '') " +
 		"FROM information_schema.CLUSTER_CONFIG " +
 		"WHERE (TYPE = 'tidb' AND `KEY` IN ('security.cluster-ssl-ca', 'security.cluster-ssl-cert', 'security.cluster-ssl-key')) " +
 		"OR (TYPE = 'tikv' AND `KEY` IN ('security.ca-path', 'security.cert-path', 'security.key-path')) " +
@@ -332,10 +384,10 @@ func clusterTLSStatus(configs []tlsConfig) string {
 		}
 	}
 	if enabled == len(instances) {
-		return "ON"
+		return "CONFIGURED"
 	}
 	if disabled == len(instances) {
-		return "OFF"
+		return "EMPTY"
 	}
 	return "INCONSISTENT"
 }

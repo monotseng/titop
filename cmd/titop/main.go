@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"sort"
@@ -30,20 +32,27 @@ const (
 	schemaLoads
 	waits
 	tikvThreads
+	errorsView
 	help
 )
 
 func main() {
 	var prometheusSpec string
-	var mysqlUser, mysqlPassword string
-	var endpoint, clusterName string
+	var mysqlUser, mysqlPassword, mysqlAddress, mysqlTLSCA, mysqlTLSServerName string
+	var endpoint, clusterName, clusterLabel, output string
 	var highQPS, highTPS float64
 	var interval, timeout, longQueryThreshold, longTxnThreshold time.Duration
-	var once, plain, noColor, showVersion bool
+	var once, plain, noColor, showVersion, mysqlTLS bool
 	flag.StringVar(&prometheusSpec, "prometheus", env("TITOP_PROMETHEUS", ""), "[cluster@]Prometheus address (for example: 127.0.0.1:9090)")
 	flag.StringVar(&prometheusSpec, "m", env("TITOP_PROMETHEUS", ""), "shorthand for --prometheus")
 	flag.StringVar(&mysqlUser, "u", env("TITOP_MYSQL_USER", ""), "TiDB SQL user (enables active-session SQL view with -p)")
 	flag.StringVar(&mysqlPassword, "p", env("TITOP_MYSQL_PASSWORD", ""), "TiDB SQL password (enables active-session SQL view with -u)")
+	flag.StringVar(&mysqlAddress, "mysql-address", env("TITOP_MYSQL_ADDRESS", ""), "comma-separated TiDB SQL addresses (default: auto-discover port 4000)")
+	flag.BoolVar(&mysqlTLS, "mysql-tls", false, "encrypt the TiDB SQL connection with TLS")
+	flag.StringVar(&mysqlTLSCA, "mysql-tls-ca", env("TITOP_MYSQL_TLS_CA", ""), "CA PEM file for the TiDB SQL TLS connection")
+	flag.StringVar(&mysqlTLSServerName, "mysql-tls-server-name", env("TITOP_MYSQL_TLS_SERVER_NAME", ""), "server name verified by the TiDB SQL TLS connection")
+	flag.StringVar(&clusterLabel, "cluster-label", env("TITOP_CLUSTER_LABEL", ""), "match the Prometheus tidb_cluster label")
+	flag.StringVar(&output, "output", "text", "output format: text or json")
 	flag.DurationVar(&interval, "interval", 5*time.Second, "refresh interval")
 	flag.DurationVar(&timeout, "timeout", 4*time.Second, "query timeout")
 	flag.DurationVar(&longQueryThreshold, "long-query-threshold", 10*time.Second, "running-query duration considered long")
@@ -68,9 +77,18 @@ func main() {
 	if highQPS <= 0 || highTPS <= 0 {
 		fatal("high-qps and high-tps must be greater than zero")
 	}
+	if output != "text" && output != "json" {
+		fatal("output must be text or json")
+	}
+	if output == "json" {
+		once, plain, noColor = true, true, true
+	}
 	userSet, passwordSet := flagWasSet("u") || os.Getenv("TITOP_MYSQL_USER") != "", flagWasSet("p") || os.Getenv("TITOP_MYSQL_PASSWORD") != ""
 	if userSet != passwordSet {
 		fatal("-u and -p must be provided together to enable the active-session SQL view")
+	}
+	if !userSet && (mysqlAddress != "" || mysqlTLS || mysqlTLSCA != "" || mysqlTLSServerName != "") {
+		fatal("MySQL address and TLS options require -u and -p")
 	}
 	clusterName, endpoint, err := parsePrometheusSpec(prometheusSpec)
 	if err != nil {
@@ -85,7 +103,16 @@ func main() {
 	var sqlClient *tidbsql.Client
 	var schemaTracker *tidbsql.SchemaTracker
 	if userSet {
-		sqlClient = tidbsql.New(mysqlUser, mysqlPassword, timeout)
+		addresses, err := parseSQLAddresses(mysqlAddress)
+		if err != nil {
+			fatal(err.Error())
+		}
+		sqlClient, err = tidbsql.New(mysqlUser, mysqlPassword, timeout, tidbsql.Options{
+			Addresses: addresses, TLS: mysqlTLS, TLSCA: mysqlTLSCA, TLSServerName: mysqlTLSServerName,
+		})
+		if err != nil {
+			fatal(err.Error())
+		}
 		schemaTracker = tidbsql.NewSchemaTracker()
 		defer sqlClient.Close()
 	}
@@ -100,12 +127,18 @@ func main() {
 	}
 	current, previous, paused, schemaKV := instances, instances, false, false
 	color := !noColor && !once && !plain && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" && isTerminal(os.Stdout)
-	snap := collect(ctx, promClient, timeout, clusterName)
-	sqlSnap := collectSQL(ctx, sqlClient, schemaTracker, snap.Instances, timeout, longQueryThreshold, longTxnThreshold)
+	promCollector := monitor.NewCollector(promClient)
+	sqlCollector := newSQLCollector(sqlClient, schemaTracker)
+	snap := collect(ctx, promCollector, timeout, clusterName, clusterLabel, current, output == "json")
+	sqlSnap := sqlCollector.collect(ctx, snap.Instances, timeout, longQueryThreshold, longTxnThreshold, current == schemaLoads || output == "json")
 	for {
-		draw(endpoint, snap, sqlSnap, sqlClient, current, schemaKV, paused, interval, longQueryThreshold, longTxnThreshold, highQPS, highTPS, plain || once, color)
+		if output == "json" {
+			writeJSONSnapshot(endpoint, snap, sqlSnap)
+		} else {
+			draw(endpoint, snap, sqlSnap, sqlClient, current, schemaKV, paused, interval, longQueryThreshold, longTxnThreshold, highQPS, highTPS, plain || once, color)
+		}
 		if once {
-			if len(snap.Errors) > 0 {
+			if len(snap.Errors) > 0 || sqlSnap.hasErrors() {
 				os.Exit(1)
 			}
 			return
@@ -121,6 +154,7 @@ func main() {
 			refresh = !paused
 		case key := <-keys:
 			timer.Stop()
+			oldView := current
 			switch key {
 			case 'q', 'Q':
 				return
@@ -144,15 +178,20 @@ func main() {
 				current = waits
 			case 'k', 'K':
 				current = tikvThreads
+			case 'e', 'E':
+				current = errorsView
 			case 'p', 'P':
 				paused = !paused
 			case ' ':
 				refresh = true
 			}
+			if current != oldView && current != help {
+				refresh = true
+			}
 		}
 		if refresh {
-			snap = collect(ctx, promClient, timeout, clusterName)
-			sqlSnap = collectSQL(ctx, sqlClient, schemaTracker, snap.Instances, timeout, longQueryThreshold, longTxnThreshold)
+			snap = collect(ctx, promCollector, timeout, clusterName, clusterLabel, current, false)
+			sqlSnap = sqlCollector.collect(ctx, snap.Instances, timeout, longQueryThreshold, longTxnThreshold, current == schemaLoads)
 		}
 	}
 }
@@ -167,45 +206,125 @@ type sqlSnapshot struct {
 	schemaErr                     error
 }
 
-func collectSQL(ctx context.Context, client *tidbsql.Client, tracker *tidbsql.SchemaTracker, instances []monitor.Instance, timeout, longQueryThreshold, longTxnThreshold time.Duration) sqlSnapshot {
+func (s sqlSnapshot) hasErrors() bool {
+	return s.sessionErr != nil || s.transactionErr != nil || s.tlsErr != nil || s.schemaErr != nil
+}
+
+func (s sqlSnapshot) errorCount() int {
+	count := 0
+	for _, err := range []error{s.sessionErr, s.transactionErr, s.tlsErr, s.schemaErr} {
+		if err != nil {
+			count++
+		}
+	}
+	return count
+}
+
+type sqlCollector struct {
+	client    *tidbsql.Client
+	tracker   *tidbsql.SchemaTracker
+	tlsStatus string
+	tlsErr    error
+	tlsAt     time.Time
+	schemaErr error
+}
+
+func newSQLCollector(client *tidbsql.Client, tracker *tidbsql.SchemaTracker) *sqlCollector {
+	return &sqlCollector{client: client, tracker: tracker, tlsStatus: "N/A"}
+}
+
+func (c *sqlCollector) collect(ctx context.Context, instances []monitor.Instance, timeout, longQueryThreshold, longTxnThreshold time.Duration, includeSchema bool) sqlSnapshot {
 	result := sqlSnapshot{tlsStatus: "N/A"}
-	if client == nil {
+	if c.client == nil {
 		return result
 	}
 	connectCtx, cancel := context.WithTimeout(ctx, timeout)
-	err := client.Connect(connectCtx, instances)
+	err := c.client.Connect(connectCtx, instances)
 	cancel()
 	if err != nil {
-		result.sessionErr, result.transactionErr, result.tlsErr, result.schemaErr = err, err, err, err
+		result.sessionErr, result.transactionErr, result.tlsErr = err, err, err
+		if includeSchema {
+			result.schemaErr = err
+		}
 		return result
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
-	result.sessions, result.sessionErr = client.ActiveSessions(queryCtx)
-	cancel()
-	if result.sessionErr == nil {
-		result.longQueries = longQueryCount(result.sessions, longQueryThreshold)
+	defer cancel()
+	type response struct {
+		kind     string
+		sessions []tidbsql.Session
+		count    int
+		status   string
+		samples  []tidbsql.SchemaSample
+		err      error
 	}
-	queryCtx, cancel = context.WithTimeout(ctx, timeout)
-	result.longTransactions, result.transactionErr = client.LongTransactionCount(queryCtx, longTxnThreshold)
-	cancel()
-	queryCtx, cancel = context.WithTimeout(ctx, timeout)
-	result.tlsStatus, result.tlsErr = client.ClusterTLSStatus(queryCtx)
-	cancel()
-	queryCtx, cancel = context.WithTimeout(ctx, timeout)
-	samples, err := client.SchemaSummary(queryCtx, tracker.LastSample())
-	cancel()
-	if err != nil {
-		result.schemaErr = err
+	queryTLS := c.tlsAt.IsZero() || time.Since(c.tlsAt) >= 5*time.Minute
+	total := 2
+	if queryTLS {
+		total++
+	}
+	if includeSchema {
+		total++
+	}
+	responses := make(chan response, total)
+	go func() {
+		rows, err := c.client.ActiveSessions(queryCtx)
+		responses <- response{kind: "sessions", sessions: rows, err: err}
+	}()
+	go func() {
+		count, err := c.client.LongTransactionCount(queryCtx, longTxnThreshold)
+		responses <- response{kind: "transactions", count: count, err: err}
+	}()
+	if queryTLS {
+		go func() {
+			status, err := c.client.ClusterTLSStatus(queryCtx)
+			responses <- response{kind: "tls", status: status, err: err}
+		}()
 	} else {
-		result.schemaLoad = tracker.Update(samples, time.Now())
+		result.tlsStatus, result.tlsErr = c.tlsStatus, c.tlsErr
+	}
+	if includeSchema {
+		go func() {
+			samples, err := c.client.SchemaSummary(queryCtx, c.tracker.LastSample())
+			responses <- response{kind: "schema", samples: samples, err: err}
+		}()
+	} else {
+		result.schemaErr = c.schemaErr
+	}
+	for range total {
+		response := <-responses
+		switch response.kind {
+		case "sessions":
+			result.sessions, result.sessionErr = response.sessions, response.err
+			if response.err == nil {
+				result.longQueries = longQueryCount(response.sessions, longQueryThreshold)
+			}
+		case "transactions":
+			result.longTransactions, result.transactionErr = response.count, response.err
+		case "tls":
+			result.tlsStatus, result.tlsErr = response.status, response.err
+			if response.err == nil {
+				c.tlsStatus, c.tlsErr, c.tlsAt = response.status, nil, time.Now()
+			}
+		case "schema":
+			result.schemaErr, c.schemaErr = response.err, response.err
+			if response.err == nil {
+				result.schemaLoad = c.tracker.Update(response.samples, time.Now())
+			}
+		}
 	}
 	return result
 }
 
-func collect(ctx context.Context, client *prometheus.Client, timeout time.Duration, clusterName string) monitor.Snapshot {
+func collect(ctx context.Context, collector *monitor.Collector, timeout time.Duration, clusterName, clusterLabel string, current view, all bool) monitor.Snapshot {
 	queryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	s := monitor.Collect(queryCtx, client)
+	options := monitor.CollectOptions{ClusterLabel: clusterLabel}
+	options.LogicalOPS = all || current == instances
+	options.TiKVThreads = all || current == tikvThreads
+	options.SQLTypes = all || current == sqlTypes
+	options.Requests = all || (current != sqlTypes && current != schemaLoads && current != errorsView)
+	s := collector.Collect(queryCtx, options)
 	if clusterName != "" {
 		s.ClusterName = clusterName
 	}
@@ -251,7 +370,7 @@ func draw(endpoint string, s monitor.Snapshot, sqlSnap sqlSnapshot, sqlClient *t
 		paint(color, positiveBad(s.ErrorRate), fmt.Sprintf("%7.2f", s.ErrorRate)),
 		paint(color, nodeColor(s), fmt.Sprintf("TiDB:%d TiKV:%d PD:%d", s.TiDBUp, s.TiKVUp, s.PDUp)),
 		clusterVersionMetric(s.Instances, color))
-	fmt.Printf(" LONG QUERY (>=%s) %s  LONG TXN (>=%s) %s  TLS %s\n",
+	fmt.Printf(" LONG QUERY (>=%s) %s  LONG TXN (>=%s) %s  CLUSTER TLS CFG %s\n",
 		shortThreshold(longQueryThreshold), sqlMetric(sqlClient != nil && sqlSnap.sessionErr == nil, sqlSnap.longQueries, color),
 		shortThreshold(longTxnThreshold), sqlMetric(sqlClient != nil && sqlSnap.transactionErr == nil, sqlSnap.longTransactions, color),
 		clusterTLSMetric(sqlClient != nil && sqlSnap.tlsErr == nil, sqlSnap.tlsStatus, color))
@@ -275,25 +394,39 @@ func draw(endpoint string, s monitor.Snapshot, sqlSnap sqlSnapshot, sqlClient *t
 		renderRequests("TiKV CLIENT REQUEST LOAD", s.Requests, color)
 	case tikvThreads:
 		renderTiKV(s.TiKVs, color)
+	case errorsView:
+		renderErrors(s, sqlSnap, color)
 	default:
-		renderInstances(s.Instances, color)
+		renderInstances(s.Instances, width, color)
 	}
 	line(width)
-	fmt.Print("Keys: [i]nstances ti[k]v threads [s]ql types schema [l]oad/m[o]de [w]aits [p]ause [space] refresh [h]elp [q]uit")
-	if len(s.Errors) > 0 {
-		fmt.Print(paint(color, red+bold, fmt.Sprintf("  WARN:%d", len(s.Errors))))
+	fmt.Print("Keys: [i]nstances ti[k]v threads [s]ql types schema [l]oad/m[o]de [w]aits [e]rrors [p]ause [space] refresh [h]elp [q]uit")
+	warnings := len(s.Errors) + sqlSnap.errorCount()
+	if warnings > 0 {
+		fmt.Print(paint(color, red+bold, fmt.Sprintf("  WARN:%d", warnings)))
 	}
 	fmt.Println()
 }
 
-func renderInstances(rows []monitor.Instance, color bool) {
+func renderInstances(rows []monitor.Instance, width int, color bool) {
 	section(color, "ALL CLUSTER NODES (DOWN first, then CPU descending)")
-	fmt.Printf(" %-19s %6s %8s %10s %9s %7s %7s %9s %9s %9s %9s %9s %9s\n", "INSTANCE", "ROLE", "STATUS", "UPTIME", "QPS", "CONN", "ACTIVE", "CPU", "RSS", "HOST MEM", "RSS/HOST%", "LREAD/s", "LWRITE/s")
+	if width < 120 {
+		fmt.Printf(" %-19s %6s %8s %9s %7s %9s %9s\n", "INSTANCE", "ROLE", "STATUS", "QPS", "ACTIVE", "CPU", "RSS")
+		if len(rows) == 0 {
+			fmt.Println(" (no TiDB instance metrics returned)")
+		}
+		for _, r := range rows {
+			fmt.Printf(" %-19.19s %6s %s %s %7.0f %s %9s\n", r.Name, r.Role, status(r.Status, color), instanceQPS(r, color), r.Active,
+				paint(color, cpuColor(r.CPU), fmt.Sprintf("%8.2f%%", r.CPU*100)), bytes(r.Memory))
+		}
+		return
+	}
+	fmt.Printf(" %-19s %6s %8s %10s %9s %7s %7s %9s %9s %9s %9s %10s %11s\n", "INSTANCE", "ROLE", "STATUS", "UPTIME", "QPS", "CONN", "ACTIVE", "CPU", "RSS", "HOST MEM", "RSS/HOST%", "READ CMD/s", "WRITE CMD/s")
 	if len(rows) == 0 {
 		fmt.Println(" (no TiDB instance metrics returned)")
 	}
 	for _, r := range rows {
-		fmt.Printf(" %-19.19s %6s %s %10s %s %7.0f %7.0f %s %9s %9s %s %9s %9s\n", r.Name, r.Role, status(r.Status, color), nodeUptime(r),
+		fmt.Printf(" %-19.19s %6s %s %10s %s %7.0f %7.0f %s %9s %9s %s %10s %11s\n", r.Name, r.Role, status(r.Status, color), nodeUptime(r),
 			instanceQPS(r, color), r.Connections, r.Active,
 			paint(color, cpuColor(r.CPU), fmt.Sprintf("%8.2f%%", r.CPU*100)), bytes(r.Memory), optionalBytes(r.HostMemory), memoryPercent(r.Memory, r.HostMemory, color),
 			logicalOPS(r, r.LogicalReads, color), logicalOPS(r, r.LogicalWrites, color))
@@ -347,9 +480,9 @@ func clusterVersion(rows []monitor.Instance) (value string, available, consisten
 
 func logicalOPS(r monitor.Instance, value float64, color bool) string {
 	if r.Role != "TIKV" || !r.LogicalOPSAvailable {
-		return fmt.Sprintf("%9s", "-")
+		return fmt.Sprintf("%10s", "-")
 	}
-	return paint(color, green, fmt.Sprintf("%9.2f", value))
+	return paint(color, green, fmt.Sprintf("%10.2f", value))
 }
 func renderTiKV(rows []monitor.TiKVInstance, color bool) {
 	section(color, "ALL TiKV INSTANCES / THREAD POOL CPU")
@@ -496,16 +629,21 @@ func renderSchemaLoad(snapshot tidbsql.SchemaLoadSnapshot, err error, client *ti
 }
 
 func renderSchemaOverview(snapshot tidbsql.SchemaLoadSnapshot, color bool) {
-	fmt.Printf(" %-24s %9s %9s %11s %11s %8s %8s %12s %12s %13s %10s %10s\n",
+	fmt.Printf(" %-24s %9s %9s %11s %11s %8s %8s %12s %12s %13s %12s %12s\n",
 		"SCHEMA", "QPS", "WRITE QPS", "AVG LAT", "TIME LOAD", "ERR/s", "ERR%",
-		"PROC KEYS/s", "WRITE KEYS/s", "AFFECT ROWS/s", "MEM/s", "DISK/s")
+		"PROC KEYS/s", "WRITE KEYS/s", "AFFECT ROWS/s", "AVG MEM/EXEC", "AVG DISK/EXEC")
 	if len(snapshot.Rows) == 0 {
 		fmt.Println(" (no schema activity during this interval)")
 		return
 	}
 	seconds := snapshot.Interval.Seconds()
 	for _, row := range limit(snapshot.Rows, 20) {
-		fmt.Printf(" %-24.24s %s %s %s %s %s %s %12s %12s %13s %10s %10s\n",
+		averageMemory, averageDisk := 0.0, 0.0
+		if row.Interval.Executions > 0 {
+			averageMemory = row.Interval.Memory / row.Interval.Executions
+			averageDisk = row.Interval.Disk / row.Interval.Executions
+		}
+		fmt.Printf(" %-24.24s %s %s %s %s %s %s %12s %12s %13s %12s %12s\n",
 			row.Schema,
 			paint(color, green, fmt.Sprintf("%9.2f", row.QPS)),
 			paint(color, green, fmt.Sprintf("%9.2f", row.WriteQPS)),
@@ -514,7 +652,7 @@ func renderSchemaOverview(snapshot tidbsql.SchemaLoadSnapshot, color bool) {
 			paint(color, positiveBad(row.Interval.Errors), fmt.Sprintf("%8s", compactNumber(row.Interval.Errors/seconds))),
 			paint(color, positiveBad(row.ErrorRate), fmt.Sprintf("%7.2f%%", row.ErrorRate*100)),
 			compactNumber(row.Interval.ProcessedKeys/seconds), compactNumber(row.Interval.WriteKeys/seconds),
-			compactNumber(row.Interval.AffectedRows/seconds), bytes(row.Interval.Memory/seconds), bytes(row.Interval.Disk/seconds))
+			compactNumber(row.Interval.AffectedRows/seconds), bytes(averageMemory), bytes(averageDisk))
 	}
 }
 
@@ -638,9 +776,9 @@ func clusterTLSMetric(available bool, status string, color bool) string {
 	}
 	code := yellow
 	switch status {
-	case "ON":
+	case "CONFIGURED":
 		code = green
-	case "OFF":
+	case "EMPTY":
 		code = red + bold
 	}
 	return paint(color, code, fmt.Sprintf("%-12s", status))
@@ -672,9 +810,58 @@ func renderHelp(color bool) {
 	fmt.Println(" l  Schema load              o  Schema overview/KV mode")
 	fmt.Println(" k  TiKV thread-pool CPU")
 	fmt.Println(" w  TiKV request-time view")
+	fmt.Println(" e  Collection errors and stale metrics")
 	fmt.Println(" p  Pause/resume automatic refresh")
 	fmt.Println(" Space  Refresh immediately  h/?  Toggle this help     q  Quit")
 	fmt.Println(" Prometheus queries are independent; missing metrics appear as warnings.")
+}
+
+func renderErrors(s monitor.Snapshot, sqlSnap sqlSnapshot, color bool) {
+	section(color, "COLLECTION ERRORS / STALE DATA")
+	if len(s.Errors) == 0 && !sqlSnap.hasErrors() {
+		fmt.Println(" (no collection errors)")
+	}
+	for _, err := range s.Errors {
+		fmt.Println(paint(color, red, " PROMETHEUS  "+err))
+	}
+	for name, at := range s.Stale {
+		fmt.Printf(" %-12s %-24s last successful sample %s\n", "STALE", name, at.Format("2006-01-02 15:04:05"))
+	}
+	for _, item := range []struct {
+		name string
+		err  error
+	}{{"ACTIVE SQL", sqlSnap.sessionErr}, {"LONG TXN", sqlSnap.transactionErr}, {"CLUSTER TLS", sqlSnap.tlsErr}, {"SCHEMA LOAD", sqlSnap.schemaErr}} {
+		if item.err != nil {
+			fmt.Println(paint(color, red, fmt.Sprintf(" SQL %-12s %v", item.name, item.err)))
+		}
+	}
+}
+
+func writeJSONSnapshot(endpoint string, s monitor.Snapshot, sqlSnap sqlSnapshot) {
+	type sqlOutput struct {
+		Sessions         []tidbsql.Session          `json:"sessions,omitempty"`
+		LongQueries      int                        `json:"long_queries"`
+		LongTransactions int                        `json:"long_transactions"`
+		TLSConfig        string                     `json:"tls_config"`
+		SchemaLoad       tidbsql.SchemaLoadSnapshot `json:"schema_load"`
+		Errors           map[string]string          `json:"errors,omitempty"`
+	}
+	errors := make(map[string]string)
+	for name, err := range map[string]error{"sessions": sqlSnap.sessionErr, "transactions": sqlSnap.transactionErr, "tls": sqlSnap.tlsErr, "schema": sqlSnap.schemaErr} {
+		if err != nil {
+			errors[name] = err.Error()
+		}
+	}
+	payload := struct {
+		Prometheus string           `json:"prometheus"`
+		Snapshot   monitor.Snapshot `json:"snapshot"`
+		SQL        sqlOutput        `json:"sql"`
+	}{endpoint, s, sqlOutput{sqlSnap.sessions, sqlSnap.longQueries, sqlSnap.longTransactions, sqlSnap.tlsStatus, sqlSnap.schemaLoad, errors}}
+	encoder := json.NewEncoder(os.Stdout)
+	encoder.SetIndent("", "  ")
+	if err := encoder.Encode(payload); err != nil {
+		fmt.Fprintln(os.Stderr, "titop: encode JSON:", err)
+	}
 }
 func limit[T any](v []T, n int) []T {
 	if len(v) > n {
@@ -913,6 +1100,26 @@ func parsePrometheusSpec(spec string) (string, string, error) {
 		endpoint = "http://" + endpoint
 	}
 	return cluster, endpoint, nil
+}
+
+func parseSQLAddresses(value string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	var addresses []string
+	seen := make(map[string]bool)
+	for _, raw := range strings.Split(value, ",") {
+		address := strings.TrimSpace(raw)
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || strings.Trim(host, "[]") == "" || port == "" {
+			return nil, fmt.Errorf("invalid --mysql-address %q; use host:port", address)
+		}
+		if !seen[address] {
+			seen[address] = true
+			addresses = append(addresses, address)
+		}
+	}
+	return addresses, nil
 }
 func env(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {

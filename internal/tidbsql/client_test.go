@@ -1,12 +1,24 @@
 package tidbsql
 
 import (
+	"crypto/tls"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"titop/internal/monitor"
 )
+
+func TestClientTLSOptions(t *testing.T) {
+	client, err := New("monitor", "secret", time.Second, Options{TLS: true, TLSServerName: "tidb.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.tlsConfig == nil || client.tlsConfig.MinVersion != tls.VersionTLS12 || client.tlsConfig.ServerName != "tidb.example.com" {
+		t.Fatalf("unexpected TLS config: %#v", client.tlsConfig)
+	}
+}
 
 func TestActiveSessionsUsesCurrentSummaryWindow(t *testing.T) {
 	if strings.Contains(strings.ToUpper(activeSessionsQuery), "INTERVAL 10 MINUTE") {
@@ -14,6 +26,9 @@ func TestActiveSessionsUsesCurrentSummaryWindow(t *testing.T) {
 	}
 	if !strings.Contains(activeSessionsQuery, "CLUSTER_STATEMENTS_SUMMARY") {
 		t.Fatal("active-session query must join the current statement-summary window")
+	}
+	if !strings.Contains(activeSessionsQuery, `NOT LIKE '/* titop */%'`) {
+		t.Fatal("active-session query must exclude TiTop's concurrent diagnostic queries")
 	}
 }
 
@@ -61,11 +76,11 @@ func TestClusterTLSStatus(t *testing.T) {
 			{component: "pd", instance: "pd-1", key: "key", value: value},
 		}
 	}
-	if got := clusterTLSStatus(configs("/tls/file.pem")); got != "ON" {
-		t.Fatalf("configured TLS status = %q, want ON", got)
+	if got := clusterTLSStatus(configs("/tls/file.pem")); got != "CONFIGURED" {
+		t.Fatalf("configured TLS status = %q, want CONFIGURED", got)
 	}
-	if got := clusterTLSStatus(configs("")); got != "OFF" {
-		t.Fatalf("empty TLS status = %q, want OFF", got)
+	if got := clusterTLSStatus(configs("")); got != "EMPTY" {
+		t.Fatalf("empty TLS status = %q, want EMPTY", got)
 	}
 	mixed := configs("/tls/file.pem")
 	mixed[4].value = ""

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,6 +15,8 @@ type Sample struct {
 	Metric map[string]string
 	Value  float64
 }
+
+const maxResponseBytes = 16 << 20
 
 type Client struct {
 	base string
@@ -44,6 +47,13 @@ func (c *Client) Query(ctx context.Context, query string) ([]Sample, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("Prometheus returned %s", resp.Status)
 	}
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if len(payload) > maxResponseBytes {
+		return nil, fmt.Errorf("Prometheus response exceeds %d MiB", maxResponseBytes>>20)
+	}
 	var body struct {
 		Status string `json:"status"`
 		Error  string `json:"error"`
@@ -55,7 +65,7 @@ func (c *Client) Query(ctx context.Context, query string) ([]Sample, error) {
 			} `json:"result"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.Unmarshal(payload, &body); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 	if body.Status != "success" {
