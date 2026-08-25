@@ -58,11 +58,13 @@ type Client struct {
 	db             *sql.DB
 	address        string
 	addresses      []string
+	port           string
 	tlsConfig      *tls.Config
 }
 
 type Options struct {
 	Addresses     []string
+	Port          int
 	TLS           bool
 	TLSCA         string
 	TLSServerName string
@@ -73,7 +75,11 @@ type tlsConfig struct {
 }
 
 func New(user, password string, timeout time.Duration, options Options) (*Client, error) {
-	client := &Client{user: user, password: password, timeout: timeout, addresses: options.Addresses}
+	port := options.Port
+	if port == 0 {
+		port = 4000
+	}
+	client := &Client{user: user, password: password, timeout: timeout, addresses: options.Addresses, port: strconv.Itoa(port)}
 	if !options.TLS && options.TLSCA == "" && options.TLSServerName == "" {
 		return client, nil
 	}
@@ -119,7 +125,7 @@ func (c *Client) Connect(ctx context.Context, instances []monitor.Instance) erro
 
 	addresses := append([]string(nil), c.addresses...)
 	if len(addresses) == 0 {
-		addresses = sqlAddresses(instances)
+		addresses = sqlAddresses(instances, c.port)
 	}
 	if len(addresses) == 0 {
 		return fmt.Errorf("Prometheus did not return any UP TiDB instances")
@@ -167,7 +173,7 @@ func (c *Client) Connect(ctx context.Context, instances []monitor.Instance) erro
 	return fmt.Errorf("cannot connect to a TiDB SQL endpoint: %s", strings.Join(failures, "; "))
 }
 
-func sqlAddresses(instances []monitor.Instance) []string {
+func sqlAddresses(instances []monitor.Instance, port string) []string {
 	seen := make(map[string]bool)
 	var addresses []string
 	for _, instance := range instances {
@@ -179,7 +185,7 @@ func sqlAddresses(instances []monitor.Instance) []string {
 			host = parsed
 		}
 		host = strings.Trim(host, "[]")
-		address := net.JoinHostPort(host, "4000")
+		address := net.JoinHostPort(host, port)
 		if host != "" && !seen[address] {
 			seen[address] = true
 			addresses = append(addresses, address)

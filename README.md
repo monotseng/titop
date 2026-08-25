@@ -27,7 +27,9 @@ TiTop 适合日常巡检、故障现场观察、压测监控和远程终端使�
 - 网络连通性：运行 TiTop 的主机需要访问 Prometheus HTTP API。
 - 可选 SQL 连通性：使用 `-u/-p` 时，需要访问自动发现的 `4000` 端口或 `--mysql-address`。
 
-默认情况下 TiTop 从 Prometheus 返回的 UP TiDB 实例中提取主机并尝试端口 `4000`；非标准端口、代理或 Kubernetes Service 可通过 `--mysql-address` 指定。
+默认情况下 TiTop 从 Prometheus 返回的 UP TiDB 实例中提取主机，并使用 `4000` 作为这些 TiDB 主机的 SQL 端口。若自动发现的 TiDB 主机统一监听其他 SQL 端口，例如 `4400`，使用 `-P 4400`。
+
+`-P/--port` 只作用于自动发现的 TiDB 主机。若实际连接入口是 F5、VIP、代理或 Kubernetes Service，应使用包含入口端口的完整地址，例如 `--mysql-address f5.example.com:6000`。这里 TiDB 后端仍可能监听 `4000`，但 TiTop 连接的是 F5 暴露的 `6000`。由于 `--mysql-address` 已包含端口，不能与 `-P/--port` 同时使用。
 
 ## 快速开始
 
@@ -93,8 +95,9 @@ export TITOP_MYSQL_PASSWORD='password'
 | --- | ---: | --- |
 | `--prometheus` | `TITOP_PROMETHEUS` | `[cluster@]Prometheus地址`，支持 URL 或 `IP:端口` |
 | `-m` | 同上 | `--prometheus` 的简写 |
-| `-u` | `TITOP_MYSQL_USER` | TiDB SQL 用户名 |
-| `-p` | `TITOP_MYSQL_PASSWORD` | TiDB SQL 密码 |
+| `-u` / `--user` | `TITOP_MYSQL_USER` | TiDB SQL 用户名 |
+| `-p` / `--password` | `TITOP_MYSQL_PASSWORD` | TiDB SQL 密码 |
+| `-P` / `--port` | `TITOP_MYSQL_PORT` 或 `4000` | 自动发现 TiDB 主机使用的 SQL 端口 |
 | `--mysql-address` | 自动发现 `:4000` | 逗号分隔的 TiDB SQL `host:port` 地址 |
 | `--mysql-tls` | `false` | 启用 TiDB SQL TLS |
 | `--mysql-tls-ca` | `TITOP_MYSQL_TLS_CA` | SQL TLS CA PEM 文件 |
@@ -111,6 +114,17 @@ export TITOP_MYSQL_PASSWORD='password'
 | `--plain` | `false` | 不清屏、不读取交互按键 |
 | `--no-color` | `false` | 禁用 ANSI 颜色 |
 | `--version` | - | 显示版本并退出 |
+
+SQL 地址示例：
+
+```bash
+# 直连自动发现的 TiDB 节点，节点 SQL 端口统一为 4000
+titop -m prometheus.example.com:9090 -u root -p 'password' -P 4000
+
+# 通过 F5 的 6000 端口连接（后端 TiDB 端口可以是 4000）
+titop -m prometheus.example.com:9090 -u root -p 'password' \
+  --mysql-address f5.example.com:6000
+```
 
 也可以设置 `NO_COLOR=1` 禁用颜色。
 

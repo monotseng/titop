@@ -11,12 +11,15 @@ import (
 )
 
 func TestClientTLSOptions(t *testing.T) {
-	client, err := New("monitor", "secret", time.Second, Options{TLS: true, TLSServerName: "tidb.example.com"})
+	client, err := New("monitor", "secret", time.Second, Options{Port: 4400, TLS: true, TLSServerName: "tidb.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if client.tlsConfig == nil || client.tlsConfig.MinVersion != tls.VersionTLS12 || client.tlsConfig.ServerName != "tidb.example.com" {
 		t.Fatalf("unexpected TLS config: %#v", client.tlsConfig)
+	}
+	if client.port != "4400" {
+		t.Fatalf("client port = %q, want 4400", client.port)
 	}
 }
 
@@ -40,8 +43,12 @@ func TestSQLAddresses(t *testing.T) {
 		{Name: "10.0.0.3:20180", Role: "TIKV", Status: "UP"},
 	}
 	want := []string{"10.0.0.2:4000", "[2001:db8::1]:4000"}
-	if got := sqlAddresses(instances); !reflect.DeepEqual(got, want) {
+	if got := sqlAddresses(instances, "4000"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("sqlAddresses() = %#v, want %#v", got, want)
+	}
+	wantCustom := []string{"10.0.0.2:4400", "[2001:db8::1]:4400"}
+	if got := sqlAddresses(instances, "4400"); !reflect.DeepEqual(got, wantCustom) {
+		t.Fatalf("sqlAddresses(custom port) = %#v, want %#v", got, wantCustom)
 	}
 }
 

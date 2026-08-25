@@ -40,14 +40,19 @@ func main() {
 	var prometheusSpec string
 	var mysqlUser, mysqlPassword, mysqlAddress, mysqlTLSCA, mysqlTLSServerName string
 	var endpoint, clusterName, clusterLabel, output string
+	var mysqlPort int
 	var highQPS, highTPS float64
 	var interval, timeout, longQueryThreshold, longTxnThreshold time.Duration
 	var once, plain, noColor, showVersion, mysqlTLS bool
 	flag.StringVar(&prometheusSpec, "prometheus", env("TITOP_PROMETHEUS", ""), "[cluster@]Prometheus address (for example: 127.0.0.1:9090)")
 	flag.StringVar(&prometheusSpec, "m", env("TITOP_PROMETHEUS", ""), "shorthand for --prometheus")
 	flag.StringVar(&mysqlUser, "u", env("TITOP_MYSQL_USER", ""), "TiDB SQL user (enables active-session SQL view with -p)")
+	flag.StringVar(&mysqlUser, "user", env("TITOP_MYSQL_USER", ""), "same as -u")
 	flag.StringVar(&mysqlPassword, "p", env("TITOP_MYSQL_PASSWORD", ""), "TiDB SQL password (enables active-session SQL view with -u)")
-	flag.StringVar(&mysqlAddress, "mysql-address", env("TITOP_MYSQL_ADDRESS", ""), "comma-separated TiDB SQL addresses (default: auto-discover port 4000)")
+	flag.StringVar(&mysqlPassword, "password", env("TITOP_MYSQL_PASSWORD", ""), "same as -p")
+	flag.IntVar(&mysqlPort, "P", envInt("TITOP_MYSQL_PORT", 4000), "SQL port for auto-discovered TiDB hosts only; do not use with --mysql-address")
+	flag.IntVar(&mysqlPort, "port", envInt("TITOP_MYSQL_PORT", 4000), "same as -P (auto-discovered TiDB hosts only)")
+	flag.StringVar(&mysqlAddress, "mysql-address", env("TITOP_MYSQL_ADDRESS", ""), "explicit SQL host:port, e.g. F5/VIP f5.example.com:6000; do not use with -P/--port")
 	flag.BoolVar(&mysqlTLS, "mysql-tls", false, "encrypt the TiDB SQL connection with TLS")
 	flag.StringVar(&mysqlTLSCA, "mysql-tls-ca", env("TITOP_MYSQL_TLS_CA", ""), "CA PEM file for the TiDB SQL TLS connection")
 	flag.StringVar(&mysqlTLSServerName, "mysql-tls-server-name", env("TITOP_MYSQL_TLS_SERVER_NAME", ""), "server name verified by the TiDB SQL TLS connection")
@@ -80,15 +85,23 @@ func main() {
 	if output != "text" && output != "json" {
 		fatal("output must be text or json")
 	}
+	if mysqlPort < 1 || mysqlPort > 65535 {
+		fatal("MySQL port must be between 1 and 65535")
+	}
 	if output == "json" {
 		once, plain, noColor = true, true, true
 	}
-	userSet, passwordSet := flagWasSet("u") || os.Getenv("TITOP_MYSQL_USER") != "", flagWasSet("p") || os.Getenv("TITOP_MYSQL_PASSWORD") != ""
+	userSet := flagWasSet("u") || flagWasSet("user") || os.Getenv("TITOP_MYSQL_USER") != ""
+	passwordSet := flagWasSet("p") || flagWasSet("password") || os.Getenv("TITOP_MYSQL_PASSWORD") != ""
 	if userSet != passwordSet {
-		fatal("-u and -p must be provided together to enable the active-session SQL view")
+		fatal("-u/--user and -p/--password must be provided together to enable SQL diagnostics")
 	}
-	if !userSet && (mysqlAddress != "" || mysqlTLS || mysqlTLSCA != "" || mysqlTLSServerName != "") {
-		fatal("MySQL address and TLS options require -u and -p")
+	portSet := flagWasSet("P") || flagWasSet("port") || os.Getenv("TITOP_MYSQL_PORT") != ""
+	if !userSet && (mysqlAddress != "" || portSet || mysqlTLS || mysqlTLSCA != "" || mysqlTLSServerName != "") {
+		fatal("MySQL connection options require -u/--user and -p/--password")
+	}
+	if mysqlAddress != "" && portSet {
+		fatal("-P/--port cannot be combined with --mysql-address because explicit addresses already include ports")
 	}
 	clusterName, endpoint, err := parsePrometheusSpec(prometheusSpec)
 	if err != nil {
@@ -108,7 +121,7 @@ func main() {
 			fatal(err.Error())
 		}
 		sqlClient, err = tidbsql.New(mysqlUser, mysqlPassword, timeout, tidbsql.Options{
-			Addresses: addresses, TLS: mysqlTLS, TLSCA: mysqlTLSCA, TLSServerName: mysqlTLSServerName,
+			Addresses: addresses, Port: mysqlPort, TLS: mysqlTLS, TLSCA: mysqlTLSCA, TLSServerName: mysqlTLSServerName,
 		})
 		if err != nil {
 			fatal(err.Error())
@@ -1126,6 +1139,18 @@ func env(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		fatal(key + " must be an integer")
+	}
+	return parsed
 }
 func flagWasSet(name string) bool {
 	found := false

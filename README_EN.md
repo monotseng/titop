@@ -27,7 +27,9 @@ Prometheus is the only required data source. TiDB credentials are optional and a
 - Network access to the Prometheus HTTP API.
 - Optional access to auto-discovered SQL port `4000` or the supplied `--mysql-address`.
 
-By default TiTop takes UP TiDB hosts from Prometheus and tries SQL port `4000`. Use `--mysql-address` for a non-standard port, proxy, load balancer, or Kubernetes Service.
+By default TiTop takes UP TiDB hosts from Prometheus and uses `4000` as the SQL port for those hosts. If all auto-discovered TiDB hosts listen on another SQL port, such as `4400`, use `-P 4400`.
+
+`-P/--port` applies only to auto-discovered TiDB hosts. If the connection entry point is an F5, VIP, proxy, or Kubernetes Service, use its complete address, for example `--mysql-address f5.example.com:6000`. The backend TiDB server may still listen on `4000`, while TiTop connects to the F5 listener on `6000`. Because `--mysql-address` already contains a port, it cannot be combined with `-P/--port`.
 
 ## Quick Start
 
@@ -93,8 +95,9 @@ Viewing other users' active sessions also requires TiDB's global `PROCESS` privi
 | --- | ---: | --- |
 | `--prometheus` | `TITOP_PROMETHEUS` | `[cluster@]Prometheus-address`, as a URL or `IP:port` |
 | `-m` | same | Shorthand for `--prometheus` |
-| `-u` | `TITOP_MYSQL_USER` | TiDB SQL user |
-| `-p` | `TITOP_MYSQL_PASSWORD` | TiDB SQL password |
+| `-u` / `--user` | `TITOP_MYSQL_USER` | TiDB SQL user |
+| `-p` / `--password` | `TITOP_MYSQL_PASSWORD` | TiDB SQL password |
+| `-P` / `--port` | `TITOP_MYSQL_PORT` or `4000` | SQL port used with auto-discovered TiDB hosts |
 | `--mysql-address` | auto-discovered `:4000` | Comma-separated TiDB SQL `host:port` addresses |
 | `--mysql-tls` | `false` | Enable TiDB SQL TLS |
 | `--mysql-tls-ca` | `TITOP_MYSQL_TLS_CA` | SQL TLS CA PEM file |
@@ -111,6 +114,17 @@ Viewing other users' active sessions also requires TiDB's global `PROCESS` privi
 | `--plain` | `false` | Do not clear the screen or read interactive keys |
 | `--no-color` | `false` | Disable ANSI colors |
 | `--version` | - | Print the version and exit |
+
+SQL address examples:
+
+```bash
+# Connect directly to auto-discovered TiDB nodes, all using SQL port 4000
+titop -m prometheus.example.com:9090 -u root -p 'password' -P 4000
+
+# Connect through an F5 listener on port 6000 (backend TiDB may use port 4000)
+titop -m prometheus.example.com:9090 -u root -p 'password' \
+  --mysql-address f5.example.com:6000
+```
 
 Set `NO_COLOR=1` to disable colors as well.
 
