@@ -75,6 +75,22 @@ func TestMetricVersion(t *testing.T) {
 	}
 }
 
+func TestTPSExcludesInternalTransactions(t *testing.T) {
+	for _, query := range clusterQueries {
+		if query.name != "tps" {
+			continue
+		}
+		if !strings.Contains(query.query, `scope="general"`) {
+			t.Fatalf("TPS query must select general-scope transactions: %s", query.query)
+		}
+		if strings.Contains(query.query, "sql_type") {
+			t.Fatalf("TPS query must not use the unrelated sql_type label: %s", query.query)
+		}
+		return
+	}
+	t.Fatal("TPS query is missing")
+}
+
 func TestNodesAreRoleAwareAndDownFirst(t *testing.T) {
 	s := Collect(context.Background(), nodeQuerier{})
 	if len(s.Instances) != 2 {

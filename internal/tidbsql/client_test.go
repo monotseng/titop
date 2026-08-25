@@ -2,10 +2,20 @@ package tidbsql
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"titop/internal/monitor"
 )
+
+func TestActiveSessionsUsesCurrentSummaryWindow(t *testing.T) {
+	if strings.Contains(strings.ToUpper(activeSessionsQuery), "INTERVAL 10 MINUTE") {
+		t.Fatal("active-session summary must not claim a rolling ten-minute window")
+	}
+	if !strings.Contains(activeSessionsQuery, "CLUSTER_STATEMENTS_SUMMARY") {
+		t.Fatal("active-session query must join the current statement-summary window")
+	}
+}
 
 func TestSQLAddresses(t *testing.T) {
 	instances := []monitor.Instance{

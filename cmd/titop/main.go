@@ -429,14 +429,14 @@ func splitSQLTypes(rows []monitor.Activity) (dml, ddl, admin, other []monitor.Ac
 }
 
 func renderActiveSessions(rows []tidbsql.Session, err error, address string, width int, color bool) {
-	const fixedWidth = 173
+	const fixedWidth = 174
 	sqlWidth := width - fixedWidth
 	if sqlWidth < 15 {
 		sqlWidth = 15
 	}
 	section(color, "ACTIVE SQL SESSIONS (target "+address+")")
-	fmt.Printf(" %-18s %20s %-13s %-16s %-15s %-16s %-8s %-12s %6s %10s %7s %9s %9s %-*s\n",
-		"INSTANCE", "ID", "DIGEST_ID", "USER", "HOST", "DB", "COMMAND", "STATE", "TIME", "AVG LAT", "EXEC", "MEM", "DISK", sqlWidth, "SQL")
+	fmt.Printf(" %-18s %20s %-13s %-16s %-15s %-16s %-8s %-12s %6s %10s %8s %9s %9s %-*s\n",
+		"INSTANCE", "ID", "DIGEST_ID", "USER", "HOST", "DB", "COMMAND", "STATE", "TIME", "WIN AVG", "WIN EXEC", "MEM", "DISK", sqlWidth, "SQL")
 	if err != nil {
 		fmt.Println(paint(color, red, " "+err.Error()))
 		return
@@ -451,7 +451,7 @@ func renderActiveSessions(rows []tidbsql.Session, err error, address string, wid
 		if highSessionResources(row) {
 			id = paint(color, red+bold, id)
 		}
-		fmt.Printf(" %-18.18s %s %-13.13s %-16.16s %-15.15s %-16.16s %-8.8s %-12.12s %6.6s %10.10s %7.7s %9.9s %9.9s %-*.*s\n",
+		fmt.Printf(" %-18.18s %s %-13.13s %-16.16s %-15.15s %-16.16s %-8.8s %-12.12s %6.6s %10.10s %8.8s %9.9s %9.9s %-*.*s\n",
 			row.Instance, id, digestID(row.Digest), row.User, row.Host, row.Database, row.Command, row.State,
 			fmt.Sprintf("%ds", row.Seconds), duration(row.AverageLatency.Seconds()), strconv.FormatInt(row.ExecCount, 10), bytes(float64(row.Memory)), bytes(float64(row.Disk)),
 			sqlWidth, sqlWidth, statement)

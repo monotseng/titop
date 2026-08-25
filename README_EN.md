@@ -11,13 +11,13 @@ Prometheus is the only required data source. TiDB credentials are optional and a
 
 ## Features
 
-- Cluster activity: QPS, TPS, P99 latency, connections, active sessions, errors, and TiDB/TiKV/PD availability.
+- Cluster activity: QPS, transaction completion rate (TPS), P99 latency, connections, active sessions, errors, and TiDB/TiKV/PD availability.
 - Current diagnostics: long-running queries, long transactions, and inter-component TLS status.
 - Node view: role, status, version, uptime, QPS, connections, CPU, RSS, host memory, and TiKV logical read/write OPS.
 - TiKV request view: OPS, average latency, P99 latency, and accumulated time load per second.
 - TiKV thread pools: Unified Read, Raft Store, Async Apply, gRPC Poll, Storage Read, and GC Worker CPU.
 - SQL type view: DML/transaction, DDL, administration, and other statements in four columns.
-- Active SQL sessions: instance, connection ID, compact `DIGEST_ID`, user, host, database, command, state, elapsed time, recent summary statistics, memory, disk spill, and SQL text.
+- Active SQL sessions: instance, connection ID, compact `DIGEST_ID`, user, host, database, command, state, elapsed time, current-window summary statistics, memory, disk spill, and SQL text.
 - Interactive operation: page switching, pause/resume, immediate refresh, plain output, and one-shot snapshots.
 
 ## Requirements
@@ -119,7 +119,7 @@ Set `NO_COLOR=1` to disable colors as well.
 
 ### Cluster Activity
 
-The first line shows cluster throughput, latency, connections, errors, component availability, and version. `QPS(1m)` and `TPS(1m)` are Prometheus rates smoothed over the latest minute; they use a different window from the short-interval Schema Load QPS shown by its actual `INTERVAL`, so the values are not expected to match exactly. When all TiDB, TiKV, and PD node versions agree, `VERSION` shows the version in green; multiple versions produce a red `MIXED`; incomplete version metrics produce a default-color `N/A`. The second line contains SQL-backed diagnostics:
+The first line shows cluster throughput, latency, connections, errors, component availability, and version. `QPS(1m)` is the execution rate of all SQL statements. `TPS(1m)` comes from `tidb_session_transaction_duration_seconds_count{scope="general"}` and represents the completion-event rate of general-scope transactions; it is not guaranteed to contain only successful commits and must not be treated as committed business volume. Both are Prometheus rates smoothed over the latest minute; they use a different window from the short-interval Schema Load QPS shown by its actual `INTERVAL`, so the values are not expected to match exactly. When all TiDB, TiKV, and PD node versions agree, `VERSION` shows the version in green; multiple versions produce a red `MIXED`; incomplete version metrics produce a default-color `N/A`. The second line contains SQL-backed diagnostics:
 
 - `LONG QUERY`: non-Sleep rows in `CLUSTER_PROCESSLIST` whose elapsed time reaches the configured threshold.
 - `LONG TXN`: rows in `CLUSTER_TIDB_TRX` whose transaction duration reaches the configured threshold.
@@ -164,7 +164,7 @@ The SQL page omits the repeated TOP 5 TiKV Request panel to leave more space for
 
 ### Active SQL Sessions
 
-With SQL credentials configured, TiTop queries `CLUSTER_PROCESSLIST` and joins `CLUSTER_STATEMENTS_SUMMARY` by instance and digest over the most recent ten minutes. Up to 30 non-Sleep sessions are shown in descending elapsed-time order.
+With SQL credentials configured, TiTop queries `CLUSTER_PROCESSLIST` and joins the current `CLUSTER_STATEMENTS_SUMMARY` window by instance and digest. `WIN EXEC` and `WIN AVG` are the cumulative execution count and weighted average latency for that digest in the current Statement Summary window. The window length is controlled by TiDB's `tidb_stmt_summary_refresh_interval`; these columns are not rolling ten-minute statistics. Up to 30 non-Sleep sessions are shown in descending elapsed-time order.
 
 `DIGEST_ID` is a stable 13-character compact identifier derived again from the original TiDB digest. It provides an Oracle SQL ID-like operator experience, but is not compatible or interchangeable with Oracle SQL ID. Both the original TiDB digest and full SQL text are too long to display efficiently in a width-constrained terminal; `DIGEST_ID` provides a short, fixed-width value for quickly comparing active sessions without crowding out other important columns.
 

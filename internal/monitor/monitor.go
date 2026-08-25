@@ -49,7 +49,7 @@ type metricDef struct{ name, query string }
 
 var clusterQueries = []metricDef{
 	{"qps", `sum(rate(tidb_executor_statement_total[1m]))`},
-	{"tps", `sum(rate(tidb_session_transaction_duration_seconds_count{sql_type!="internal"}[1m]))`},
+	{"tps", `sum(rate(tidb_session_transaction_duration_seconds_count{scope="general"}[1m]))`},
 	{"p99", `histogram_quantile(0.99, sum(rate(tidb_server_handle_query_duration_seconds_bucket[5m])) by (le))`},
 	{"connections", `sum(tidb_server_connections)`},
 	{"active", `sum(tidb_server_tokens)`},

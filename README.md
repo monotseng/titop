@@ -11,7 +11,7 @@ TiTop 适合日常巡检、故障现场观察、压测监控和远程终端使�
 
 ## 功能概览
 
-- 集群活动：QPS、TPS、P99、连接数、活跃数、错误率及 TiDB/TiKV/PD 在线节点数。
+- 集群活动：QPS、事务完成速率（TPS）、P99、连接数、活跃数、错误率及 TiDB/TiKV/PD 在线节点数。
 - 当前异常：长查询、长事务和 TiDB 组件间 TLS 状态。
 - 节点视图：角色、状态、版本、运行时间、QPS、连接、CPU、RSS、主机内存及 TiKV 逻辑读写 OPS。
 - TiKV 请求：OPS、平均延迟、P99 延迟和每秒累计时间负载。
@@ -119,7 +119,7 @@ export TITOP_MYSQL_PASSWORD='password'
 
 ### Cluster Activity
 
-第一行展示集群总体吞吐、延迟、连接、错误率、节点数和组件版本。`QPS(1m)` 和 `TPS(1m)` 是 Prometheus 最近一分钟的 rate 平滑值，与 Schema Load 按标题中实际 `INTERVAL` 计算的短周期 QPS 口径不同，不要求两者严格相等。TiDB、TiKV 和 PD 所有节点版本一致时，`VERSION` 显示绿色版本号；检测到多个版本时显示红色 `MIXED`；版本指标不完整时显示默认色 `N/A`。第二行展示依赖 SQL 连接的诊断状态：
+第一行展示集群总体吞吐、延迟、连接、错误率、节点数和组件版本。`QPS(1m)` 是全部 SQL 语句执行速率；`TPS(1m)` 来自 `tidb_session_transaction_duration_seconds_count{scope="general"}`，表示业务作用域事务完成事件的速率，不保证只包含成功提交事务，因此不等同于业务提交量。两者都是 Prometheus 最近一分钟的 rate 平滑值，与 Schema Load 按标题中实际 `INTERVAL` 计算的短周期 QPS 口径不同，不要求两者严格相等。TiDB、TiKV 和 PD 所有节点版本一致时，`VERSION` 显示绿色版本号；检测到多个版本时显示红色 `MIXED`；版本指标不完整时显示默认色 `N/A`。第二行展示依赖 SQL 连接的诊断状态：
 
 - `LONG QUERY`：`CLUSTER_PROCESSLIST` 中非 Sleep 且运行时间达到阈值的会话数量。
 - `LONG TXN`：`CLUSTER_TIDB_TRX` 中持续时间达到阈值的事务数量。
@@ -164,7 +164,7 @@ SQL 页面不会重复展示 TOP 5 TiKV Request，以便为 SQL 信息保留更�
 
 ### Active SQL Sessions
 
-提供 SQL 凭据后，TiTop 查询 `CLUSTER_PROCESSLIST`，并以实例和 digest 关联最近十分钟的 `CLUSTER_STATEMENTS_SUMMARY`。页面最多显示 30 个非 Sleep 会话，按执行时间降序排列。
+提供 SQL 凭据后，TiTop 查询 `CLUSTER_PROCESSLIST`，并以实例和 digest 关联当前 `CLUSTER_STATEMENTS_SUMMARY` 窗口。`WIN EXEC` 和 `WIN AVG` 分别表示该 digest 在当前 Statement Summary 窗口中的累计执行次数和加权平均延迟；窗口长度由 TiDB 的 `tidb_stmt_summary_refresh_interval` 控制，它们不是最近十分钟的滚动统计。页面最多显示 30 个非 Sleep 会话，按执行时间降序排列。
 
 `DIGEST_ID` 是由 TiDB 原始 digest 再次生成的 13 位稳定短标识，使用体验类似 Oracle SQL ID，但不与 Oracle SQL ID 等价。TiDB 原始 digest 和完整 SQL 文本都比较长，在有限宽度的终端中直接展示会挤压其他关键列；`DIGEST_ID` 可以用较短的固定宽度快速对照多个活跃会话。
 
