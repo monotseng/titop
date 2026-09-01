@@ -137,6 +137,9 @@ func TestCollectorUsesViewOptionsAndStaleCache(t *testing.T) {
 	if first.QPS != 42 {
 		t.Fatalf("QPS = %v, want 42", first.QPS)
 	}
+	if !first.Availability["cluster/qps"] || first.Availability["cluster/tps"] {
+		t.Fatalf("unexpected metric availability: %#v", first.Availability)
+	}
 	for _, query := range querier.calls {
 		if query == activityQueries[0].query || strings.Contains(query, "tikv_thread_cpu_seconds_total") || strings.Contains(query, "tikv_storage_command_total") || strings.Contains(query, "tidb_tikvclient_request_seconds") {
 			t.Fatalf("disabled view-specific query was collected: %s", query)
@@ -148,6 +151,9 @@ func TestCollectorUsesViewOptionsAndStaleCache(t *testing.T) {
 	second := collector.Collect(context.Background(), CollectOptions{})
 	if second.QPS != 42 || second.Stale["cluster/qps"].IsZero() {
 		t.Fatalf("cached QPS was not retained: %#v", second)
+	}
+	if !second.Availability["cluster/qps"] {
+		t.Fatal("a cached metric must remain available and be marked stale")
 	}
 }
 

@@ -140,9 +140,6 @@ Set `NO_COLOR=1` to disable colors as well.
 | `w` | TiKV request-time view |
 | `e` | Collection errors and stale metrics |
 | `p` | Pause/resume refresh |
-| `o` | Toggle the Schema Overview and KV subviews |
-| `w` | TiKV request latency/load |
-| `p` | Pause or resume automatic refresh |
 | `Space` | Refresh immediately |
 | `h` / `?` | Toggle help |
 | `q` | Quit |
@@ -276,15 +273,17 @@ These colors are visual hints, not a replacement for a production alerting polic
 
 ## Build and Test
 
+The command is separated by responsibility: `main.go` only starts the program, `config.go` owns CLI configuration, `app.go` manages the refresh lifecycle, `render_text.go` and `render_format.go` implement terminal output, `output_json.go` owns the JSON contract, and `sql_collector.go` coordinates SQL diagnostics. Prometheus, TiDB SQL, and terminal capabilities remain in dedicated `internal` packages.
+
 ```bash
 make test
 make vet
 make build
 ```
 
-The native binary is written to `bin/titop`. The repository includes GitHub Actions CI for formatting, tests, `go vet`, and build verification.
+The native binary is written to `bin/titop`. GitHub Actions runs formatting, tests, coverage, and `go vet` on Go 1.23 and the current stable release, plus the race detector, Staticcheck, govulncheck, and cross-platform build checks.
 
-Build Linux ARM64 and AMD64 releases:
+Build Linux, macOS, and Windows releases:
 
 ```bash
 make release
@@ -295,7 +294,10 @@ Outputs:
 ```text
 release/titop-linux-arm64
 release/titop-linux-amd64
-release/titop                 # ARM64 compatibility copy
+release/titop-darwin-arm64
+release/titop-darwin-amd64
+release/titop-windows-amd64.exe
+release/checksums.txt
 ```
 
 Override the embedded version:
@@ -311,7 +313,9 @@ make release VERSION=0.9.0
 ./titop -m 10.0.0.10:9090 --plain --no-color
 ```
 
-`--once` exits non-zero when Prometheus or SQL-enhanced queries fail. Use `--output json` for scripts, inspections, and CI.
+`--once` exits non-zero when Prometheus or SQL-enhanced queries fail. Use `--output json` for scripts, inspections, and CI. The top-level `schema_version` identifies the output contract; `snapshot.Availability` distinguishes real zero values from metrics with no data, while `snapshot.Stale` identifies cached values and their collection times.
+
+Pushing a `v*` Git tag triggers a GoReleaser workflow that creates multi-platform archives, SHA-256 checksums, and a GitHub Release. The default local version comes from `git describe` and can be overridden with `make release VERSION=...`.
 
 ## Known Limitations
 

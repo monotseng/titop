@@ -128,7 +128,7 @@ func (c *Client) Connect(ctx context.Context, instances []monitor.Instance) erro
 		addresses = sqlAddresses(instances, c.port)
 	}
 	if len(addresses) == 0 {
-		return fmt.Errorf("Prometheus did not return any UP TiDB instances")
+		return fmt.Errorf("prometheus did not return any UP TiDB instances")
 	}
 	var failures []string
 	for index, address := range addresses {

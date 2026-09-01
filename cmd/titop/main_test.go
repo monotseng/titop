@@ -29,6 +29,33 @@ func TestFormatUptime(t *testing.T) {
 	}
 }
 
+func TestSQLPageLimitsFitTerminalHeight(t *testing.T) {
+	for _, height := range []int{16, 24, 40, 80} {
+		typeRows, sessionRows := sqlPageLimits(height)
+		if typeRows < 1 || sessionRows < 1 {
+			t.Fatalf("height %d produced invalid limits: %d, %d", height, typeRows, sessionRows)
+		}
+		if typeRows+sessionRows+13 > height && height >= 15 {
+			t.Fatalf("height %d overflows: type=%d session=%d", height, typeRows, sessionRows)
+		}
+	}
+	if typeRows, sessionRows := sqlPageLimits(0); typeRows != 15 || sessionRows != 30 {
+		t.Fatalf("unknown terminal fallback = %d, %d", typeRows, sessionRows)
+	}
+}
+
+func TestFitDisplayUsesTerminalColumnWidth(t *testing.T) {
+	if got := fitDisplay("查询abc", 6); got != "查询ab" {
+		t.Fatalf("fitDisplay() = %q, want %q", got, "查询ab")
+	}
+	if got := fitDisplay("abc", 5); got != "abc  " {
+		t.Fatalf("fitDisplay() padding = %q", got)
+	}
+	if got := fitDisplay("select\x1b[2J 1", 20); strings.ContainsRune(got, '\x1b') {
+		t.Fatalf("fitDisplay() retained terminal escape: %q", got)
+	}
+}
+
 func TestParsePrometheusSpec(t *testing.T) {
 	tests := []struct {
 		spec, wantCluster, wantEndpoint string

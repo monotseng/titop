@@ -1,14 +1,87 @@
 package tidbsql
 
 import (
+	"context"
 	"crypto/tls"
+	"database/sql/driver"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+
 	"titop/internal/monitor"
 )
+
+func mockClient(t *testing.T) (*Client, sqlmock.Sqlmock) {
+	t.Helper()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return &Client{db: db}, mock
+}
+
+func TestActiveSessionsScansRows(t *testing.T) {
+	client, mock := mockClient(t)
+	columns := []string{"INSTANCE", "ID", "USER", "HOST", "DB", "COMMAND", "TIME", "STATE", "INFO", "DIGEST", "MEM", "DISK", "EXEC_COUNT", "AVG_LATENCY"}
+	mock.ExpectQuery("(?s)FROM information_schema.CLUSTER_PROCESSLIST").WillReturnRows(
+		sqlmock.NewRows(columns).AddRow("tidb-1:4000", 7, "app", "host", "shop", "Query", 12, "running", "select 1", "abc", "1024", "2048", 3, 1500000),
+	)
+	rows, err := client.ActiveSessions(context.Background())
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ActiveSessions() rows=%#v err=%v", rows, err)
+	}
+	if rows[0].ID != 7 || rows[0].Memory != 1024 || rows[0].AverageLatency != 1500*time.Microsecond {
+		t.Fatalf("unexpected session: %#v", rows[0])
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSchemaSummaryScansRows(t *testing.T) {
+	client, mock := mockClient(t)
+	columns := []string{"INSTANCE", "SCHEMA", "BEGIN", "EXEC", "WRITE", "ERRORS", "LATENCY", "TOTAL_KEYS", "PROCESSED_KEYS", "COP", "BACKOFF", "WRITE_KEYS", "WRITE_SIZE", "RETRIES", "ROWS", "MEM", "DISK"}
+	values := []driver.Value{"tidb-1:4000", "shop", time.Now(), 10, 4, 1, 2000, 100, 80, 5, 2, 30, 4096, 1, 4, 8192, 0}
+	mock.ExpectQuery("(?s)FROM information_schema.CLUSTER_STATEMENTS_SUMMARY").WithArgs(sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows(columns).AddRow(values...))
+	rows, err := client.SchemaSummary(context.Background(), time.Now().Add(-time.Second))
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("SchemaSummary() rows=%#v err=%v", rows, err)
+	}
+	if rows[0].Schema != "shop" || rows[0].Counters.Executions != 10 || rows[0].Counters.WriteSize != 4096 {
+		t.Fatalf("unexpected schema sample: %#v", rows[0])
+	}
+}
+
+func TestDiagnosticQueries(t *testing.T) {
+	client, mock := mockClient(t)
+	mock.ExpectQuery("(?s)FROM information_schema.CLUSTER_TIDB_TRX").WithArgs(int64(60)).WillReturnRows(sqlmock.NewRows([]string{"COUNT"}).AddRow(2))
+	count, err := client.LongTransactionCount(context.Background(), time.Minute)
+	if err != nil || count != 2 {
+		t.Fatalf("LongTransactionCount()=%d, %v", count, err)
+	}
+	mock.ExpectQuery("(?s)FROM information_schema.CLUSTER_CONFIG").WillReturnRows(sqlmock.NewRows([]string{"TYPE", "INSTANCE", "KEY", "VALUE"}).
+		AddRow("tidb", "tidb-1", "ca", "x").AddRow("tidb", "tidb-1", "cert", "x").AddRow("tidb", "tidb-1", "key", "x").
+		AddRow("tikv", "tikv-1", "ca", "x").AddRow("tikv", "tikv-1", "cert", "x").AddRow("tikv", "tikv-1", "key", "x").
+		AddRow("pd", "pd-1", "ca", "x").AddRow("pd", "pd-1", "cert", "x").AddRow("pd", "pd-1", "key", "x"))
+	status, err := client.ClusterTLSStatus(context.Background())
+	if err != nil || status != "CONFIGURED" {
+		t.Fatalf("ClusterTLSStatus()=%q, %v", status, err)
+	}
+}
+
+func TestConnectRequiresDiscoveredEndpoint(t *testing.T) {
+	client, err := New("monitor", "secret", time.Second, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Connect(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "UP TiDB") {
+		t.Fatalf("unexpected Connect error: %v", err)
+	}
+}
 
 func TestClientTLSOptions(t *testing.T) {
 	client, err := New("monitor", "secret", time.Second, Options{Port: 4400, TLS: true, TLSServerName: "tidb.example.com"})

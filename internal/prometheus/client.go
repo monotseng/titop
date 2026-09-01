@@ -45,14 +45,14 @@ func (c *Client) Query(ctx context.Context, query string) ([]Sample, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Prometheus returned %s", resp.Status)
+		return nil, fmt.Errorf("prometheus returned %s", resp.Status)
 	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
 	if len(payload) > maxResponseBytes {
-		return nil, fmt.Errorf("Prometheus response exceeds %d MiB", maxResponseBytes>>20)
+		return nil, fmt.Errorf("prometheus response exceeds %d MiB", maxResponseBytes>>20)
 	}
 	var body struct {
 		Status string `json:"status"`
@@ -69,7 +69,7 @@ func (c *Client) Query(ctx context.Context, query string) ([]Sample, error) {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 	if body.Status != "success" {
-		return nil, fmt.Errorf("Prometheus query failed: %s", body.Error)
+		return nil, fmt.Errorf("prometheus query failed: %s", body.Error)
 	}
 	if body.Data.ResultType != "vector" {
 		return nil, fmt.Errorf("unexpected result type %q", body.Data.ResultType)

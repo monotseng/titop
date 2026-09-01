@@ -45,6 +45,7 @@ type Snapshot struct {
 	Requests                                      []RequestStat
 	Errors                                        []string
 	Stale                                         map[string]time.Time
+	Availability                                  map[string]bool
 }
 
 type CollectOptions struct {
@@ -128,7 +129,7 @@ func Collect(ctx context.Context, q Querier) Snapshot {
 }
 
 func (c *Collector) Collect(ctx context.Context, options CollectOptions) Snapshot {
-	s := Snapshot{At: time.Now(), Stale: make(map[string]time.Time)}
+	s := Snapshot{At: time.Now(), Stale: make(map[string]time.Time), Availability: make(map[string]bool)}
 	type result struct {
 		def     metricDef
 		samples []prometheus.Sample
@@ -180,6 +181,7 @@ func (c *Collector) Collect(ctx context.Context, options CollectOptions) Snapsho
 	hostMemory := map[string]float64{}
 	requests := map[string]*RequestStat{}
 	for r := range ch {
+		s.Availability[r.key] = r.err == nil && len(r.samples) > 0
 		if r.err != nil {
 			c.errors[r.key] = r.err.Error()
 			cached, found := c.cache[r.key]
@@ -188,6 +190,7 @@ func (c *Collector) Collect(ctx context.Context, options CollectOptions) Snapsho
 			}
 			r.samples = cached.samples
 			c.stale[r.key] = cached.at
+			s.Availability[r.key] = len(r.samples) > 0
 		} else {
 			c.cache[r.key] = cachedSamples{samples: r.samples, at: s.At}
 			delete(c.errors, r.key)

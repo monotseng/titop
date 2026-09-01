@@ -140,9 +140,6 @@ titop -m prometheus.example.com:9090 -u root -p 'password' \
 | `w` | TiKV 请求耗时 |
 | `e` | 采集错误和陈旧指标详情 |
 | `p` | 暂停或继续刷新 |
-| `o` | 在 Schema Overview 和 KV 子视图间切换 |
-| `w` | TiKV 请求耗时 |
-| `p` | 暂停或继续自动刷新 |
 | `Space` | 立即刷新 |
 | `h` / `?` | 打开或关闭帮助 |
 | `q` | 退出 |
@@ -276,17 +273,19 @@ Statement Summary 可能因 `tidb_stmt_summary_max_stmt_count` 限制而淘汰 d
 
 ## 构建
 
+代码按职责拆分：`main.go` 仅负责启动，`config.go` 负责 CLI 配置，`app.go` 管理刷新生命周期，`render_text.go` 与 `render_format.go` 负责终端展示，`output_json.go` 维护 JSON 输出契约，`sql_collector.go` 协调 SQL 诊断采集。Prometheus、TiDB SQL 和终端能力位于各自的 `internal` 包中。
+
 ```bash
 make test
 make vet
 make build
 ```
 
-仓库包含 GitHub Actions CI；push 和 pull request 会自动检查格式、运行测试与 `go vet`，并验证主程序能够构建。
+仓库包含 GitHub Actions CI；push 和 pull request 会在 Go 1.23 与当前稳定版上运行格式、测试、覆盖率和 `go vet` 检查，并执行 race detector、Staticcheck、govulncheck 及跨平台构建验证。
 
 本机构建产物位于 `bin/titop`。
 
-构建 Linux ARM64 和 AMD64 release：
+构建 Linux、macOS 和 Windows release：
 
 ```bash
 make release
@@ -297,7 +296,10 @@ make release
 ```text
 release/titop-linux-arm64
 release/titop-linux-amd64
-release/titop                 # ARM64 兼容副本
+release/titop-darwin-arm64
+release/titop-darwin-amd64
+release/titop-windows-amd64.exe
+release/checksums.txt
 ```
 
 覆盖版本号：
@@ -313,7 +315,9 @@ make release VERSION=0.9.0
 ./titop -m 10.0.0.10:9090 --plain --no-color
 ```
 
-`--once` 在 Prometheus 或 SQL 增强查询出现错误时以非零状态退出。`--output json` 可供脚本、巡检和 CI 使用。
+`--once` 在 Prometheus 或 SQL 增强查询出现错误时以非零状态退出。`--output json` 可供脚本、巡检和 CI 使用。JSON 顶层的 `schema_version` 表示输出契约版本；`snapshot.Availability` 可用于区分真实零值和无数据指标，`snapshot.Stale` 则标记使用缓存值的指标及其采集时间。
+
+推送 `v*` Git tag 时，发布工作流会通过 GoReleaser 创建多平台归档、SHA-256 校验和及 GitHub Release。默认版本来自 `git describe`，也可通过 `make release VERSION=...` 覆盖。
 
 ## 已知限制
 

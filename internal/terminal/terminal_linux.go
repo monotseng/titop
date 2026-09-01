@@ -16,11 +16,16 @@ type State struct {
 type windowSize struct{ Rows, Cols, Xpixel, Ypixel uint16 }
 
 func Width(f *os.File) int {
+	_, cols := Size(f)
+	return cols
+}
+
+func Size(f *os.File) (rows, cols int) {
 	var size windowSize
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&size))); errno != 0 {
-		return 0
+		return 0, 0
 	}
-	return int(size.Cols)
+	return int(size.Rows), int(size.Cols)
 }
 
 func MakeRaw(f *os.File) (*State, error) {
