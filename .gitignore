@@ -5,3 +5,4 @@
 /.gopath/
 *.log
 *.pid
+/ash/

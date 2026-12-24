@@ -37,9 +37,12 @@ func run() {
 		fmt.Println("titop", version)
 		return
 	}
-	promClient, err := prometheus.New(cfg.endpoint, cfg.timeout)
-	if err != nil {
-		fatal(err.Error())
+	var promClient *prometheus.Client
+	if cfg.endpoint != "" {
+		promClient, err = prometheus.New(cfg.endpoint, cfg.timeout)
+		if err != nil {
+			fatal(err.Error())
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -58,6 +61,12 @@ func run() {
 		}
 		schemaTracker = tidbsql.NewSchemaTracker()
 		defer sqlClient.Close()
+	}
+	if cfg.ash {
+		if err := runASH(ctx, cfg, sqlClient, promClient); err != nil {
+			fatal(err.Error())
+		}
+		return
 	}
 	keys := make(chan byte, 1)
 	if !cfg.once && !cfg.plain {

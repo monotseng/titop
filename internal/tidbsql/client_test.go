@@ -171,3 +171,20 @@ func TestClusterTLSStatus(t *testing.T) {
 		t.Fatalf("missing TLS status = %q, want UNKNOWN", got)
 	}
 }
+
+func TestASHSessions(t *testing.T) {
+	client, mock := mockClient(t)
+	for _, include := range []bool{true, false} {
+		info, sql := "''", ""
+		if include {
+			info = "COALESCE[(]p.INFO, ''[)]"
+			sql = "SELECT 1"
+		}
+		mock.ExpectQuery("(?s)COALESCE[(]p.STATE, ''[)], " + info + ", .*FROM information_schema.CLUSTER_PROCESSLIST AS p WHERE p.COMMAND <> 'Sleep'").WillReturnRows(
+			sqlmock.NewRows(strings.Fields("instance id user host db command time state sql digest mem disk count latency")).AddRow("node", 1, "app", "host", "db", "Query", 2, "running", sql, "abc", "1024", "0", 0, 0))
+		rows, err := client.ASHSessions(context.Background(), include)
+		if err != nil || len(rows) != 1 || rows[0].SQL != sql || rows[0].Memory != 1024 {
+			t.Fatal(err, rows)
+		}
+	}
+}

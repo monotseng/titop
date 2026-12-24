@@ -11,6 +11,9 @@ import (
 )
 
 type config struct {
+	ash, ashNoSQL, ashRepeat                                    bool
+	ashWindow, ashDir                                           string
+	ashInterval                                                 time.Duration
 	prometheusSpec, endpoint, clusterName, clusterLabel, output string
 	mysqlUser, mysqlPassword, mysqlAddress, mysqlTLSCA          string
 	mysqlTLSServerName                                          string
@@ -47,12 +50,21 @@ func loadConfig() (config, bool, error) {
 	flag.BoolVar(&cfg.plain, "plain", false, "do not clear the terminal or read keys")
 	flag.BoolVar(&cfg.noColor, "no-color", false, "disable ANSI colors")
 	flag.BoolVar(&showVersion, "version", false, "print version")
+	flag.BoolVar(&cfg.ash, "ash", false, "record active sessions to CSV without the interactive display")
+	flag.StringVar(&cfg.ashWindow, "ash-window", "", "local HH:MM-HH:MM or YYYY-MM-DD HH:MM:SS,YYYY-MM-DD HH:MM:SS (default continuous)")
+	flag.DurationVar(&cfg.ashInterval, "ash-interval", 5*time.Second, "ASH sampling interval (minimum 1s)")
+	flag.StringVar(&cfg.ashDir, "ash-dir", "./ash", "ASH output directory")
+	flag.BoolVar(&cfg.ashNoSQL, "ash-no-sql", false, "omit the SQL sample dictionary")
+	flag.BoolVar(&cfg.ashRepeat, "ash-repeat", false, "repeat the HH:MM-HH:MM window daily")
 	flag.Parse()
 	if showVersion {
 		return cfg, true, nil
 	}
 	if err := cfg.validate(); err != nil {
 		return config{}, false, err
+	}
+	if cfg.ash && cfg.mysqlAddress != "" {
+		return cfg, false, nil
 	}
 	cluster, endpoint, err := parsePrometheusSpec(cfg.prometheusSpec)
 	if err != nil {
@@ -97,6 +109,28 @@ func (cfg *config) validate() error {
 		return fmt.Errorf("-P/--port cannot be combined with --mysql-address because explicit addresses already include ports")
 	}
 	cfg.sqlEnabled = userSet
+	if cfg.ash {
+		if !userSet || cfg.mysqlUser == "" {
+			return fmt.Errorf("--ash requires SQL credentials (-u and -p)")
+		}
+		if cfg.once {
+			return fmt.Errorf("--ash conflicts with --once and --output json")
+		}
+		if cfg.ashInterval < time.Second || strings.TrimSpace(cfg.ashDir) == "" {
+			return fmt.Errorf("--ash requires --ash-interval >= 1s and a nonempty --ash-dir")
+		}
+		cfg.mysqlAddress = strings.TrimSpace(cfg.mysqlAddress)
+	} else {
+		var invalid string
+		flag.Visit(func(f *flag.Flag) {
+			if strings.HasPrefix(f.Name, "ash-") {
+				invalid = f.Name
+			}
+		})
+		if invalid != "" {
+			return fmt.Errorf("--%s requires --ash", invalid)
+		}
+	}
 	return nil
 }
 

@@ -4,7 +4,7 @@
 
 TiTop 是一个面向 TiDB 集群的轻量级实时终端监控工具，交互体验参考 `oratop`。它直接查询 Prometheus，并可选连接 TiDB SQL 端口，在一个终端中集中展示集群负载、节点状态、TiKV 请求、线程池 CPU、SQL 类型和活跃会话。
 
-TiTop 适合日常巡检、故障现场观察、压测监控和远程终端使用。Prometheus 是必需数据源；TiDB 数据库账号是可选项，仅在需要活跃会话、长事务和组件间 TLS 状态时使用。
+TiTop 适合日常巡检、故障现场观察、压测监控和远程终端使用。实时监控模式下 Prometheus 是必需数据源；TiDB 数据库账号是可选项，仅在需要活跃会话、长事务和组件间 TLS 状态时使用。
 
 > [!IMPORTANT]
 > TiDB 数据库账号并非必需。启用 SQL 增强功能时，只需使用能够读取所需诊断系统表的最小权限专用账号，无需授予任何业务数据读写权限或管理权限。
@@ -24,7 +24,7 @@ TiTop 适合日常巡检、故障现场观察、压测监控和远程终端使�
 
 - Linux：交互式终端依赖 Linux TTY；其他平台可以使用 `--once` 或 `--plain`。
 - Go 1.23 或更高版本：仅从源码构建时需要。
-- 网络连通性：运行 TiTop 的主机需要访问 Prometheus HTTP API。
+- 网络连通性：实时监控时运行 TiTop 的主机需要访问 Prometheus HTTP API。
 - 可选 SQL 连通性：使用 `-u/-p` 时，需要访问自动发现的 `4000` 端口或 `--mysql-address`。
 
 默认情况下 TiTop 从 Prometheus 返回的 UP TiDB 实例中提取主机，并使用 `4000` 作为这些 TiDB 主机的 SQL 端口。若自动发现的 TiDB 主机统一监听其他 SQL 端口，例如 `4400`，使用 `-P 4400`。
@@ -88,6 +88,23 @@ export TITOP_MYSQL_PASSWORD='password'
 > **不要使用 `root` 用户或其他高权限管理账号运行 TiTop。** 请创建专用的只读监控账号，避免因凭据泄露、误操作或工具运行环境被入侵而危及整个集群。
 
 要查看其他用户的活跃会话，TiDB 还要求账号拥有全局 `PROCESS` 权限；没有该权限时，`CLUSTER_PROCESSLIST` 通常只返回当前账号自己的会话，可能使 `LONG QUERY` 错误显示为零。实际所需权限会因 TiDB 版本和集群安全策略而异。请遵循最小权限原则，不要授予 `SUPER`、DDL、DML、用户管理或授权管理权限，并验证该账号不能修改业务数据或集群配置。
+
+## 夜间 ASH 采集
+
+预先设置环境变量 `TITOP_MYSQL_USER` 和 `TITOP_MYSQL_PASSWORD`，确保该账号能看到目标会话。使用 `--mysql-address` 可直连 TiDB，也可以改用 `-m` 从 Prometheus 自动发现实例。
+
+```bash
+nohup ./bin/titop --ash --mysql-address tidb.example.com:4000 \
+  --ash-window "01:00-06:00" --ash-interval 5s --ash-dir ./ash \
+  > titop-ash.log 2>&1 &
+```
+
+- `--ash` 独立运行，无交互界面。按运行主机本地时间进入当前或下一个窗口，到结束时间退出。支持跨天 `23:00-06:00`，加 `--ash-repeat` 每天重复。
+- 一次性指定日期可用 `--ash-window "2026-12-17 01:00:00,2026-12-17 06:00:00"`。省略窗口会立即持续采集，每天零点切换文件。
+- `--ash-interval` 默认 5 秒，最小 1 秒。采样失败写日志并重试，零活跃会话不产生明细行。短 SQL 可能漏采，行数不能当作执行次数。
+- `--ash-dir` 默认 `./ash`。每个窗口按实际开始时间生成 UTF-8 BOM 文件。请自行管理磁盘空间和历史文件。
+- `ash_YYYYMMDD_HHMMSS.csv` 每行一个活跃会话，含完整 SQL_DIGEST、执行秒数和按 1024² 字节换算的内存及磁盘用量。Excel 导入时将 SESSION_ID 和 SQL_DIGEST 指定为文本以保留精度。
+- `sql_YYYYMMDD_HHMMSS.csv` 按非空 Digest 保存首条非空 SQL 样本，换行和制表符替换为空格。样本可能包含敏感参数，使用 `--ash-no-sql` 关闭字典。两个文件可按 SQL_DIGEST 关联。
 
 ## 命令行参数
 

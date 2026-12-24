@@ -212,10 +212,29 @@ WHERE p.COMMAND <> 'Sleep' AND p.ID <> CONNECTION_ID()
 ORDER BY p.TIME DESC`
 
 func (c *Client) ActiveSessions(ctx context.Context) ([]Session, error) {
+	return c.sessions(ctx, activeSessionsQuery)
+}
+
+// ASHSessions skips statement summary aggregation on the sampling path.
+func (c *Client) ASHSessions(ctx context.Context, includeSQL bool) ([]Session, error) {
+	info := "''"
+	if includeSQL {
+		info = "COALESCE(p.INFO, '')"
+	}
+	return c.sessions(ctx, `
+/* titop */ SELECT p.INSTANCE, p.ID, p.USER, p.HOST, COALESCE(p.DB, ''), p.COMMAND,
+ p.TIME, COALESCE(p.STATE, ''), `+info+`, COALESCE(p.DIGEST, ''),
+ COALESCE(p.MEM, 0), COALESCE(p.DISK, 0), 0, 0
+ FROM information_schema.CLUSTER_PROCESSLIST AS p
+ WHERE p.COMMAND <> 'Sleep' AND p.ID <> CONNECTION_ID()
+ AND COALESCE(p.INFO, '') NOT LIKE '/* titop */%'`)
+}
+
+func (c *Client) sessions(ctx context.Context, query string) ([]Session, error) {
 	if c.db == nil {
 		return nil, fmt.Errorf("TiDB SQL connection is not initialized")
 	}
-	rows, err := c.db.QueryContext(ctx, activeSessionsQuery)
+	rows, err := c.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

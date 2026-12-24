@@ -4,10 +4,10 @@
 
 TiTop is a lightweight, near-real-time terminal monitor for TiDB clusters, inspired by the workflow of `oratop`. It queries Prometheus directly and can optionally connect to a TiDB SQL endpoint to provide active-session, long-transaction, and cluster TLS diagnostics.
 
-Prometheus is the only required data source. TiDB credentials are optional and are used exclusively for SQL-enhanced diagnostics.
+Live monitoring requires Prometheus and optionally uses SQL credentials. ASH recording requires SQL credentials and can run without Prometheus.
 
 > [!IMPORTANT]
-> TiDB credentials are not required. When SQL-enhanced diagnostics are enabled, use a dedicated least-privilege account that can read only the required diagnostic system tables; no application-data write or administrative privileges are needed.
+> Live monitoring can run without TiDB credentials. When SQL-enhanced diagnostics are enabled, use a dedicated least-privilege account that can read only the required diagnostic system tables; no application-data write or administrative privileges are needed.
 
 ## Features
 
@@ -88,6 +88,23 @@ For clusters that require encrypted SQL connections, specify an address and CA:
 > **Do not run TiTop as `root` or with another highly privileged administrative account.** Create a dedicated read-only monitoring account so that exposed credentials, accidental operations, or a compromised runtime environment cannot put the entire cluster at risk.
 
 Viewing other users' active sessions also requires TiDB's global `PROCESS` privilege. Without it, `CLUSTER_PROCESSLIST` normally shows only the monitoring account's own sessions and `LONG QUERY` can misleadingly appear as zero. Exact privileges vary by TiDB version and policy. Do not grant `SUPER`, DDL, DML, user-management, or grant-management privileges, and verify that the account cannot modify application data or cluster configuration.
+
+## Overnight ASH recording
+
+Set `TITOP_MYSQL_USER` and `TITOP_MYSQL_PASSWORD` for an account that can see the target sessions. Use a direct SQL address as below or replace it with `-m` for Prometheus discovery.
+
+```bash
+nohup ./bin/titop --ash --mysql-address tidb.example.com:4000 \
+  --ash-window "01:00-06:00" --ash-interval 5s --ash-dir ./ash \
+  > titop-ash.log 2>&1 &
+```
+
+- `--ash` runs without a UI. The current or next window uses host local time and ends automatically. Overnight windows such as `23:00-06:00` work with optional daily `--ash-repeat`.
+- Use `--ash-window "2026-12-17 01:00:00,2026-12-17 06:00:00"` for specific dates. Omit the window for continuous recording with midnight rotation.
+- `--ash-interval` defaults to 5s, minimum 1s. Check the log for failed samples and retries. Idle samples produce no rows. Short statements can be missed and row counts measure samples.
+- `--ash-dir` defaults to `./ash`. Manage retention manually. Each window produces UTF-8 BOM CSV files named by actual start time.
+- `ash_YYYYMMDD_HHMMSS.csv` has one row per active session per sample, with full digest, elapsed seconds and memory/disk in MiB. Import SESSION_ID and SQL_DIGEST as text in Excel.
+- `sql_YYYYMMDD_HHMMSS.csv` stores the first nonempty SQL sample per nonempty SQL_DIGEST, replacing tabs and line breaks with spaces. Samples can contain sensitive values. Use `--ash-no-sql` to omit this file.
 
 ## Command-line Options
 
